@@ -3,6 +3,7 @@ mod voice;
 pub use voice::{run_wsl_voice_doctor, LocalVoicePort, VoiceEngine};
 
 use crate::domain::{AlertKind, AttentionRequest, AttentionResponse};
+use crate::notification::TtsProgram;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -10,18 +11,26 @@ pub trait InteractionPort {
     fn read_instruction(&mut self) -> io::Result<Option<String>>;
     fn show_delta(&mut self, delta: &str) -> io::Result<()>;
     fn show_status(&mut self, message: &str) -> io::Result<()>;
+    fn show_completion(&mut self, summary: &str) -> io::Result<()>;
     fn request_attention(&mut self, request: &AttentionRequest) -> io::Result<AttentionResponse>;
     fn alert(&mut self, kind: AlertKind, message: &str) -> io::Result<()>;
 }
 
 pub struct TerminalPort {
     notifier: crate::notification::Notifier,
+    speak_responses: bool,
 }
 
 impl TerminalPort {
-    pub fn new(speak: bool) -> Self {
+    pub fn new(
+        speak: bool,
+        speak_responses: bool,
+        voice: Option<String>,
+        tts_program: Option<TtsProgram>,
+    ) -> Self {
         Self {
-            notifier: crate::notification::Notifier::new(speak),
+            notifier: crate::notification::Notifier::with_tts(speak, voice, tts_program),
+            speak_responses,
         }
     }
 
@@ -51,7 +60,22 @@ impl InteractionPort for TerminalPort {
         Ok(())
     }
 
+    fn show_completion(&mut self, summary: &str) -> io::Result<()> {
+        if self.speak_responses {
+            self.notifier
+                .alert_with_speech(AlertKind::Completed, summary)
+        } else {
+            self.notifier.alert(AlertKind::Completed, "Codex finished.")
+        }
+    }
+
     fn request_attention(&mut self, request: &AttentionRequest) -> io::Result<AttentionResponse> {
+        let announcement = if request.choices.is_empty() {
+            "Codex needs your input."
+        } else {
+            "Codex needs approval."
+        };
+        self.notifier.alert(AlertKind::Attention, announcement)?;
         eprintln!("\n\n[attention] {}", request.summary);
         if let Some(details) = &request.details {
             eprintln!("{details}");

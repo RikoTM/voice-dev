@@ -70,14 +70,11 @@ impl<H: Harness, I: InteractionPort> Controller<H, I> {
                     HarnessEvent::OutputDelta(delta) => self.interaction.show_delta(&delta)?,
                     HarnessEvent::Status(message) => self.interaction.show_status(&message)?,
                     HarnessEvent::AttentionRequired(request) => {
-                        self.interaction
-                            .alert(AlertKind::Attention, &request.summary)?;
                         let response = self.interaction.request_attention(&request)?;
                         self.harness.respond(response)?;
                     }
                     HarnessEvent::Completed { summary } => {
-                        let spoken = concise_summary(&summary);
-                        self.interaction.alert(AlertKind::Completed, &spoken)?;
+                        self.interaction.show_completion(&summary)?;
                         break;
                     }
                     HarnessEvent::Failed { message } => {
@@ -88,32 +85,5 @@ impl<H: Harness, I: InteractionPort> Controller<H, I> {
             }
         }
         Ok(())
-    }
-}
-
-fn concise_summary(value: &str) -> String {
-    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return "Codex finished.".into();
-    }
-    let mut chars = normalized.chars();
-    let shortened = chars.by_ref().take(220).collect::<String>();
-    if chars.next().is_some() {
-        format!("{shortened}…")
-    } else {
-        shortened
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::concise_summary;
-
-    #[test]
-    fn summary_is_short_enough_to_speak() {
-        let input = "word ".repeat(100);
-        let summary = concise_summary(&input);
-        assert!(summary.chars().count() <= 221);
-        assert!(summary.ends_with('…'));
     }
 }

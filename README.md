@@ -62,6 +62,18 @@ Dialog controls deliberately require the wake phrase:
 
 When the dialog is closed, ambient speech without the wake phrase is ignored. Use `--start-in-dialog` to begin listening conversationally as soon as the session starts.
 
+When Codex requests a command or file approval, voice mode says only “Codex needs approval.” You can respond directly with “approve once,” “deny,” or “stop task.” Say “what needs approval?”, “what am I approving?”, or “details” to hear the command and reason before deciding.
+
+Codex responses are spoken by default in voice mode. The spoken form is capped at 2,000 characters; longer responses remain visible in the terminal. Control response narration independently from other spoken alerts:
+
+```sh
+# Keep alert speech, but do not read Codex responses.
+cargo run -- --voice --no-speak-responses
+
+# Silence ordinary speech but still read Codex responses.
+cargo run -- --voice --no-speech --speak-responses
+```
+
 The preferred WSL adapter captures the default Windows/RDP microphone with a Rust WASAPI helper, detects the end of the utterance, converts it to 16 kHz mono audio, and transcribes it locally with `whisper.cpp`. Audio is deleted after transcription and is not sent to a cloud speech service. It listens only while waiting for an instruction or explicit feedback—not while Codex works.
 
 If the Whisper runtime is absent, `--voice-engine auto` falls back to the installed Windows recognizer. Use `--voice-engine whisper` to require Whisper or `--voice-engine windows` to force the legacy recognizer.
@@ -71,6 +83,16 @@ Completion, attention, and error chimes plus optional spoken summaries are route
 ```sh
 cargo run -- --voice --tts-voice "Microsoft Zira Desktop"
 ```
+
+For another speech engine, `--tts-program PATH` launches an executable directly, passes any repeated `--tts-arg VALUE` arguments, and writes UTF-8 text to its standard input. The program must play the speech synchronously and exit when playback finishes. No shell is involved.
+
+```sh
+cargo run -- --voice \
+  --tts-program /path/to/local-tts-player \
+  --tts-arg /path/to/voice-model
+```
+
+See [docs/tts.md](docs/tts.md) for local neural and OpenAI-backed options.
 
 For RDP, enable both directions before connecting:
 
@@ -86,9 +108,12 @@ Other options:
 
 - `--wake-phrase "hey computer"` changes the phrase.
 - `--start-in-dialog` starts in continuous dialog mode without waiting for the first wake phrase.
+- `--speak-responses` reads Codex responses; it is the voice-mode default.
+- `--no-speak-responses` keeps completion alerts without reading response content.
 - `--voice-engine auto|whisper|windows` selects transcription.
 - `--no-speech` keeps alert sounds but disables spoken summaries.
 - `--tts-voice NAME` chooses an installed Windows voice; `--voice-doctor` lists them.
+- `--tts-program PATH` and repeated `--tts-arg VALUE` use an external synchronous TTS player.
 - `--speak` enables operating-system speech in terminal mode.
 - `--read-only` prevents workspace edits.
 - `/quit` exits terminal mode.

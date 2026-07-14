@@ -43,6 +43,9 @@ Scope:
 - Treat the first wake phrase as the start of a continuous dialog so follow-up turns do not need the wake phrase.
 - Require the wake phrase for dialog controls such as start, go away, stop listening, and quit.
 - Finish speech output before reopening the microphone to prevent self-transcription.
+- Announce approval requests concisely and disclose the command/reason only when asked.
+- Allow Codex response narration to be enabled independently from other spoken alerts.
+- Support an external TTS program over a simple UTF-8 standard-input contract.
 
 Acceptance criteria:
 
@@ -62,7 +65,7 @@ Implemented local transcription pipeline:
 4. Transcribe locally with the official prebuilt `whisper.cpp` CLI and `small.en-q5_1` model.
 5. Detect the wake phrase from the local transcript.
 
-The current Windows OS voice is explicitly provisional. `--no-speech` preserves distinct alert sounds without synthesized speech, and `--tts-voice` allows selection among installed voices. A bundled neural TTS backend remains in the daily-use phase so it can be evaluated and packaged independently of recognition.
+The current Windows OS voice is explicitly provisional. `--no-speech` preserves distinct alert sounds without synthesized speech, `--tts-voice` selects among installed voices, and `--tts-program` can invoke a local neural player. A bundled neural TTS backend remains in the daily-use phase so it can be evaluated and packaged independently of recognition.
 
 ## Phase 3 — Codex progress and checkpoints
 

@@ -2,7 +2,7 @@ use super::InteractionPort;
 use crate::domain::{
     AlertKind, AttentionKind, AttentionRequest, AttentionResponse, Choice, Question,
 };
-use crate::notification::Notifier;
+use crate::notification::{Notifier, TtsProgram};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -293,6 +293,7 @@ pub struct LocalVoicePort {
     notifier: Notifier,
     wake_phrase: String,
     dialog_active: bool,
+    speak_responses: bool,
 }
 
 pub fn run_wsl_voice_doctor() -> io::Result<()> {
@@ -343,7 +344,9 @@ impl LocalVoicePort {
         engine: VoiceEngine,
         speak: bool,
         tts_voice: Option<String>,
+        tts_program: Option<TtsProgram>,
         start_in_dialog: bool,
+        speak_responses: bool,
     ) -> io::Result<Self> {
         if std::env::var_os("WSL_INTEROP").is_none() {
             return Err(io::Error::new(
@@ -364,9 +367,10 @@ impl LocalVoicePort {
         eprintln!("[voice] recognition engine: {}", recognizer.name());
         Ok(Self {
             recognizer,
-            notifier: Notifier::with_voice(speak, tts_voice),
+            notifier: Notifier::with_tts(speak, tts_voice, tts_program),
             wake_phrase: wake_phrase.into(),
             dialog_active: start_in_dialog,
+            speak_responses,
         })
     }
 
@@ -411,10 +415,23 @@ impl LocalVoicePort {
         }
     }
 
-    fn hear_exact_choice(&mut self, choices: &[Choice]) -> io::Result<String> {
+    fn hear_approval_choice(
+        &mut self,
+        request: &AttentionRequest,
+        choices: &[Choice],
+    ) -> io::Result<String> {
         loop {
             let heard = self.hear()?;
             let normalized = normalize_phrase(&heard);
+            if is_approval_detail_request(&normalized) {
+                self.notifier
+                    .alert_with_speech(AlertKind::Attention, &approval_description(request))?;
+                self.notifier.alert(
+                    AlertKind::Attention,
+                    "Say approve once, deny, or stop task.",
+                )?;
+                continue;
+            }
             if let Some(choice) = choices.iter().find(|choice| {
                 normalized == normalize_phrase(&choice.id)
                     || normalized == normalize_phrase(&choice.label)
@@ -458,6 +475,15 @@ impl InteractionPort for LocalVoicePort {
         Ok(())
     }
 
+    fn show_completion(&mut self, summary: &str) -> io::Result<()> {
+        if self.speak_responses {
+            self.notifier
+                .alert_with_speech(AlertKind::Completed, &response_for_speech(summary))
+        } else {
+            self.notifier.alert(AlertKind::Completed, "Codex finished.")
+        }
+    }
+
     fn request_attention(&mut self, request: &AttentionRequest) -> io::Result<AttentionResponse> {
         let mut answers = BTreeMap::new();
         for question in &request.questions {
@@ -476,12 +502,12 @@ impl InteractionPort for LocalVoicePort {
             let voice_choices = choices_for_voice(&request.choices);
             let prompt = match request.kind {
                 AttentionKind::CommandApproval | AttentionKind::FileApproval => {
-                    "Say approve once, deny, or stop task."
+                    "Codex needs approval. Say approve once, deny, stop task, or ask what needs approval."
                 }
                 AttentionKind::Question => "Say one of the available choices.",
             };
             self.notifier.alert(AlertKind::Attention, prompt)?;
-            Some(self.hear_exact_choice(&voice_choices)?)
+            Some(self.hear_approval_choice(request, &voice_choices)?)
         };
 
         Ok(AttentionResponse {
@@ -568,6 +594,43 @@ fn is_quit_phrase(value: &str) -> bool {
     )
 }
 
+fn is_approval_detail_request(value: &str) -> bool {
+    matches!(
+        value,
+        "details"
+            | "read details"
+            | "tell me more"
+            | "what needs approval"
+            | "what needs my approval"
+            | "what does it need approval for"
+            | "what does codex need"
+            | "what is it asking for"
+            | "what am i approving"
+    )
+}
+
+fn approval_description(request: &AttentionRequest) -> String {
+    match request.details.as_deref().map(str::trim) {
+        Some(details) if !details.is_empty() => format!("{} {details}", request.summary),
+        _ => request.summary.clone(),
+    }
+}
+
+fn response_for_speech(value: &str) -> String {
+    const MAX_RESPONSE_CHARS: usize = 2_000;
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return "Codex finished without a text response.".into();
+    }
+    let mut chars = normalized.chars();
+    let shortened = chars.by_ref().take(MAX_RESPONSE_CHARS).collect::<String>();
+    if chars.next().is_some() {
+        format!("{shortened}… The remainder is available in the terminal.")
+    } else {
+        shortened
+    }
+}
+
 fn extract_wake_instruction(value: &str, wake_phrase: &str) -> WakeResult {
     let value = value.trim();
     let normalized_value = normalize_phrase(value);
@@ -624,8 +687,9 @@ fn choices_for_voice(choices: &[Choice]) -> Vec<Choice> {
 #[cfg(test)]
 mod tests {
     use super::{
-        choices_for_voice, dialog_action, extract_wake_instruction, normalize_phrase, Choice,
-        DialogAction, WakeResult,
+        approval_description, choices_for_voice, dialog_action, extract_wake_instruction,
+        is_approval_detail_request, normalize_phrase, response_for_speech, AttentionKind,
+        AttentionRequest, Choice, DialogAction, WakeResult,
     };
 
     #[test]
@@ -723,5 +787,35 @@ mod tests {
             dialog_action("Computer quit voice dev", "computer", true),
             DialogAction::Quit
         );
+    }
+
+    #[test]
+    fn recognizes_requests_for_approval_details() {
+        assert!(is_approval_detail_request("what needs approval"));
+        assert!(is_approval_detail_request("what am i approving"));
+        assert!(!is_approval_detail_request("approve once"));
+    }
+
+    #[test]
+    fn approval_description_includes_optional_reason() {
+        let request = AttentionRequest {
+            id: "1".into(),
+            kind: AttentionKind::CommandApproval,
+            summary: "Codex wants to run cargo test.".into(),
+            details: Some("It verifies the change.".into()),
+            choices: vec![],
+            questions: vec![],
+        };
+        assert_eq!(
+            approval_description(&request),
+            "Codex wants to run cargo test. It verifies the change."
+        );
+    }
+
+    #[test]
+    fn spoken_response_is_bounded() {
+        let spoken = response_for_speech(&"word ".repeat(1_000));
+        assert!(spoken.chars().count() < 2_100);
+        assert!(spoken.ends_with("The remainder is available in the terminal."));
     }
 }
