@@ -332,7 +332,7 @@ pub fn run_wsl_voice_doctor() -> io::Result<()> {
     }
     let tts = TtsBackend::select(TtsEngine::Auto, None, "af_maple", 1.0, None)?;
     println!("tts-engine={}", tts.description());
-    Notifier::with_tts(true, tts).alert(
+    Notifier::with_tts(true, tts, true).alert(
         AlertKind::Ready,
         "Voice Dev can reach Windows audio and speech services.",
     )?;
@@ -346,6 +346,7 @@ impl LocalVoicePort {
         engine: VoiceEngine,
         speak: bool,
         tts: TtsBackend,
+        audible_alerts: bool,
         start_in_dialog: bool,
         speak_responses: bool,
     ) -> io::Result<Self> {
@@ -368,7 +369,7 @@ impl LocalVoicePort {
         eprintln!("[voice] recognition engine: {}", recognizer.name());
         Ok(Self {
             recognizer,
-            notifier: Notifier::with_tts(speak, tts),
+            notifier: Notifier::with_tts(speak, tts, audible_alerts),
             wake_phrase: wake_phrase.into(),
             dialog_active: start_in_dialog,
             speak_responses,

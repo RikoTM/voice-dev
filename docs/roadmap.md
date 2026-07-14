@@ -28,6 +28,8 @@ Branch: `phase/02-local-voice`
 
 Increment branches: `phase/02-dialog-mode`, `phase/02-kokoro-tts`
 
+Interaction increment branch: `phase/02-barge-in`
+
 Status: implemented and field-tested
 
 Scope:
@@ -68,6 +70,8 @@ Implemented local transcription pipeline:
 5. Detect the wake phrase from the local transcript.
 
 Local Kokoro neural speech is implemented through the official sherpa-onnx Windows x64 runtime. `scripts/setup-kokoro.sh` installs pinned, checksum-verified artifacts without Python; `--tts-engine auto` prefers it when installed. `--kokoro-voice` and `--kokoro-speed` configure it, while Windows `System.Speech` and the generic external-program contract remain available as fallbacks.
+
+Bell and chime alerts default to silent. `--audible-alerts` enables them independently from spoken alerts and response narration.
 
 ## Phase 3 — Codex progress and checkpoints
 

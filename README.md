@@ -84,7 +84,7 @@ The preferred WSL adapter captures the default Windows/RDP microphone with a Rus
 
 If the Whisper runtime is absent, `--voice-engine auto` falls back to the installed Windows recognizer. Use `--voice-engine whisper` to require Whisper or `--voice-engine windows` to force the legacy recognizer.
 
-Completion, attention, and error chimes plus optional spoken summaries are routed through Windows so they follow RDP audio redirection. To avoid speech while retaining alerts, use `--no-speech`.
+Bell and chime alerts are silent by default. Use `--audible-alerts` to enable the terminal bell and Windows/RDP alert sounds. Spoken summaries are controlled separately; use `--no-speech` to disable them.
 
 Kokoro offers three English voices in the installed model. `af_maple` is the default; `af_sol` and British female `bf_vale` are also available. Numeric speaker IDs `0-102` can select every voice in the multilingual model:
 
@@ -126,7 +126,8 @@ Other options:
 - `--speak-responses` reads Codex responses; it is the voice-mode default.
 - `--no-speak-responses` keeps completion alerts without reading response content.
 - `--voice-engine auto|whisper|windows` selects transcription.
-- `--no-speech` keeps alert sounds but disables spoken summaries.
+- `--no-speech` disables spoken summaries and response narration.
+- `--audible-alerts` enables terminal bell and Windows/RDP chime sounds; they default off.
 - `--tts-engine auto|kokoro|windows` selects speech synthesis; auto prefers installed Kokoro.
 - `--kokoro-voice af_maple|af_sol|bf_vale|ID` selects a Kokoro speaker.
 - `--kokoro-speed 0.5..2.0` changes Kokoro's speaking rate.

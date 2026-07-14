@@ -188,6 +188,7 @@ impl KokoroTts {
 pub struct Notifier {
     speak: bool,
     tts: TtsBackend,
+    audible_alerts: bool,
 }
 
 impl Notifier {
@@ -195,11 +196,16 @@ impl Notifier {
         Self {
             speak,
             tts: TtsBackend::Windows { voice: None },
+            audible_alerts: false,
         }
     }
 
-    pub fn with_tts(speak: bool, tts: TtsBackend) -> Self {
-        Self { speak, tts }
+    pub fn with_tts(speak: bool, tts: TtsBackend, audible_alerts: bool) -> Self {
+        Self {
+            speak,
+            tts,
+            audible_alerts,
+        }
     }
 
     pub fn alert(&self, kind: AlertKind, message: &str) -> io::Result<()> {
@@ -215,10 +221,12 @@ impl Notifier {
     }
 
     fn emit(&self, kind: AlertKind, message: &str, speak_message: bool) -> io::Result<()> {
-        print!("\x07");
-        io::stdout().flush()?;
         eprintln!("\n[{}] {message}", label(kind));
-        play_alert(kind);
+        if self.audible_alerts {
+            print!("\x07");
+            io::stdout().flush()?;
+            play_alert(kind);
+        }
         if speak_message {
             speak(message, &self.tts)?;
         }

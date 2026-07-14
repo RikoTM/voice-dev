@@ -22,9 +22,9 @@ pub struct TerminalPort {
 }
 
 impl TerminalPort {
-    pub fn new(speak: bool, speak_responses: bool, tts: TtsBackend) -> Self {
+    pub fn new(speak: bool, speak_responses: bool, tts: TtsBackend, audible_alerts: bool) -> Self {
         Self {
-            notifier: crate::notification::Notifier::with_tts(speak, tts),
+            notifier: crate::notification::Notifier::with_tts(speak, tts, audible_alerts),
             speak_responses,
         }
     }

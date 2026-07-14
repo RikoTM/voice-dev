@@ -30,6 +30,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut kokoro_speed = 1.0;
     let mut tts_program = None;
     let mut tts_args = Vec::new();
+    let mut audible_alerts = false;
     let mut speak_responses = None;
     let mut start_in_dialog = false;
     let mut voice_doctor = false;
@@ -77,6 +78,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ));
             }
             "--tts-arg" => tts_args.push(args.next().ok_or("--tts-arg requires a value")?),
+            "--audible-alerts" => audible_alerts = true,
             "--voice-doctor" => voice_doctor = true,
             "--wake-phrase" => {
                 wake_phrase = args.next().ok_or("--wake-phrase requires a phrase")?;
@@ -127,13 +129,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             voice_engine,
             voice_speech,
             tts,
+            audible_alerts,
             start_in_dialog,
             speak_responses,
         )?;
         Controller::new(harness, interaction).run(config)?;
     } else {
         let harness = CodexHarness::spawn()?;
-        let interaction = TerminalPort::new(speak, speak_responses, tts);
+        let interaction = TerminalPort::new(speak, speak_responses, tts, audible_alerts);
         Controller::new(harness, interaction).run(config)?;
     }
     Ok(())
@@ -141,7 +144,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "voice-dev {}\n\nUSAGE:\n    voice-dev [--cwd PATH] [--voice] [--voice-engine ENGINE] [--wake-phrase PHRASE]\n              [--start-in-dialog] [--speak-responses|--no-speak-responses] [--no-speech]\n              [--tts-engine ENGINE] [--tts-voice NAME] [--kokoro-voice NAME|ID]\n              [--kokoro-speed RATE] [--tts-program PATH] [--tts-arg VALUE] [--speak] [--read-only]\n    voice-dev --voice-doctor\n\nVoice engines: auto (default), whisper, windows.\nTTS engines: auto (Kokoro when installed), kokoro, windows.\nThe first wake phrase starts a continuous dialog; say WAKE_PHRASE + 'go away' to close it.\nSpoken responses default on in voice mode. An external TTS program reads UTF-8 text from stdin.\nRun scripts/setup-wsl-voice.sh for local Whisper and scripts/setup-kokoro.sh for local neural speech.\nIn terminal mode, enter /quit to exit.",
+        "voice-dev {}\n\nUSAGE:\n    voice-dev [--cwd PATH] [--voice] [--voice-engine ENGINE] [--wake-phrase PHRASE]\n              [--start-in-dialog] [--speak-responses|--no-speak-responses] [--no-speech]\n              [--tts-engine ENGINE] [--tts-voice NAME] [--kokoro-voice NAME|ID]\n              [--kokoro-speed RATE] [--tts-program PATH] [--tts-arg VALUE] [--audible-alerts]\n              [--speak] [--read-only]\n    voice-dev --voice-doctor\n\nVoice engines: auto (default), whisper, windows.\nTTS engines: auto (Kokoro when installed), kokoro, windows.\nBell and chime alerts are silent unless --audible-alerts is set.\nThe first wake phrase starts a continuous dialog; say WAKE_PHRASE + 'go away' to close it.\nSpoken responses default on in voice mode. An external TTS program reads UTF-8 text from stdin.\nRun scripts/setup-wsl-voice.sh for local Whisper and scripts/setup-kokoro.sh for local neural speech.\nIn terminal mode, enter /quit to exit.",
         env!("CARGO_PKG_VERSION")
     );
 }
