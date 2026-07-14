@@ -1,0 +1,151 @@
+# Delivery roadmap
+
+Each phase is developed on its own `phase/NN-name` branch and ends with at least one verified commit. A later phase branches from the completed prior phase so each milestone remains independently inspectable.
+
+## Phase 1 — Codex protocol foundation
+
+Branch: `phase/01-codex-protocol`
+
+Status: complete
+
+Scope:
+
+- Provider-neutral controller, session, event, attention, and interaction-port types.
+- Codex App Server threads and turns over JSON-RPC/JSONL.
+- Streamed output, user questions, command approvals, and file approvals.
+- Terminal interaction port, terminal bell, and optional operating-system speech.
+
+Acceptance criteria:
+
+- A real Codex turn starts and completes through App Server.
+- Follow-up instructions retain the same Codex thread.
+- The controller contains no Codex-specific or terminal-specific behavior.
+- Unit tests, formatting, and linting pass.
+
+## Phase 2 — Local voice loop
+
+Branch: `phase/02-local-voice`
+
+Status: in progress
+
+Scope:
+
+- Add `LocalVoicePort` behind the existing `InteractionPort` boundary.
+- Support the current WSL/Windows environment first, including Windows microphone and audio routing.
+- Listen for a configurable wake phrase such as “computer.”
+- Transcribe a complete instruction, submit it, then stop listening while Codex works.
+- Play distinct completion, attention, and error alerts.
+- Keep the recognizer and speech engine replaceable so CPAL, ONNX, and whisper.cpp can be introduced without controller changes.
+
+Acceptance criteria:
+
+- A user can wake the companion and submit an instruction without pressing a button.
+- Ambient speech without the wake phrase is ignored.
+- The microphone is not consuming conversational input while the harness is working.
+- The completion alert is audible from WSL through the Windows/RDP audio path.
+- Terminal mode remains available as a diagnostic fallback.
+
+Planned portable voice engine:
+
+1. Capture 16 kHz mono PCM with CPAL.
+2. Use a low-cost VAD to identify utterance boundaries.
+3. Detect the wake phrase locally.
+4. Transcribe conversational audio with whisper.cpp through `whisper-rs`.
+5. Use bundled chimes and replaceable local/OS TTS adapters.
+
+## Phase 3 — Reliable harness parity and Claude
+
+Branch: `phase/03-claude-adapter`
+
+Status: planned
+
+Scope:
+
+- Add `ClaudeHarness` behind the existing `Harness` trait.
+- Prefer Claude Code's `stream-json` CLI plus hooks so personal Claude Code authentication can be reused.
+- Normalize completion, failure, question, permission, progress, and cancellation events.
+- Add session persistence and recovery after either harness exits unexpectedly.
+
+Acceptance criteria:
+
+- The same interaction port can select Codex or Claude without behavior changes.
+- Follow-up turns resume the correct provider session.
+- Provider-specific payloads do not escape their harness adapter.
+
+## Phase 4 — Safe vocal approvals
+
+Branch: `phase/04-safe-voice-approvals`
+
+Status: planned
+
+Scope:
+
+- Read back a concise operation description before accepting a voice decision.
+- Require exact phrases such as “approve once,” “deny,” or “stop task.”
+- Keep conversation confirmation separate from tool authorization.
+- Classify sensitive operations and require keyboard or authenticated-device confirmation.
+- Record an audit trail of the recognized approval phrase and operation.
+
+Acceptance criteria:
+
+- A generic “yes” can never approve a tool operation.
+- Voice approvals default to one operation, never permanent access.
+- Destructive, credential, publish, deployment, and broad-permission operations cannot be approved by voice.
+
+## Phase 5 — Remote conversation
+
+Branch: `phase/05-remote-control`
+
+Status: planned
+
+Add a `RemoteInteractionPort` and a phone-friendly web/PWA client:
+
+```text
+phone microphone
+      |
+      | encrypted WebSocket + short-lived pairing token
+      v
+outbound companion connection on workstation
+      |
+      v
+conversation controller -> selected harness
+```
+
+The workstation companion makes an outbound connection to a relay, allowing operation behind NAT without opening an inbound port. The remote client supplies wake/push-to-talk modes, streamed status, push notifications, spoken summaries, and explicit approval controls.
+
+Security requirements:
+
+- Pair devices locally with a short-lived QR code or one-time code.
+- Use end-to-end encryption in addition to transport TLS.
+- Bind each session to an explicit workstation and repository.
+- Show exact command/file approval details on the remote client.
+- Require device authentication for approvals and prohibit high-risk approvals by voice.
+- Keep Codex App Server on local stdio or loopback; never publish it through the relay.
+- Provide immediate revoke, mute, stop-task, and disconnect controls.
+
+Acceptance criteria:
+
+- A paired phone can start and continue a workstation session away from the computer.
+- The phone receives a notification when the harness completes or needs input.
+- Disconnecting the relay does not expose or terminate the local harness session.
+
+This provides a `/rc`-style experience while keeping the companion—not the coding harness—as the remote security boundary.
+
+## Phase 6 — Daily-use polish
+
+Branch: `phase/06-daily-use`
+
+Status: planned
+
+Scope:
+
+- System tray/menu, startup service, microphone indicator, and immediate mute control.
+- Audio-device selection, echo suppression, barge-in behavior, and sleep/resume recovery.
+- Configurable wake phrase, voices, time checkpoints, repositories, and provider defaults.
+- Packaging and upgrade paths for Windows/WSL, macOS, and Linux.
+
+Acceptance criteria:
+
+- The companion can run throughout a normal workday without accumulating stale sessions or audio processes.
+- Microphone state and the active repository are always visible.
+- Crash recovery and computer sleep do not lose the conversation mapping.
