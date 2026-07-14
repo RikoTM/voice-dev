@@ -24,6 +24,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut voice_engine = VoiceEngine::Auto;
     let mut voice_speech = true;
     let mut tts_voice = None;
+    let mut start_in_dialog = false;
     let mut voice_doctor = false;
     let mut sandbox = SandboxMode::WorkspaceWrite;
     let mut args = env::args().skip(1);
@@ -40,6 +41,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     VoiceEngine::parse(&args.next().ok_or("--voice-engine requires a name")?)?;
             }
             "--no-speech" => voice_speech = false,
+            "--start-in-dialog" => start_in_dialog = true,
             "--tts-voice" => {
                 tts_voice = Some(args.next().ok_or("--tts-voice requires a name")?);
             }
@@ -64,7 +66,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = SessionConfig { cwd, sandbox };
     if voice {
         let harness = CodexHarness::spawn()?;
-        let interaction = LocalVoicePort::wsl(wake_phrase, voice_engine, voice_speech, tts_voice)?;
+        let interaction = LocalVoicePort::wsl(
+            wake_phrase,
+            voice_engine,
+            voice_speech,
+            tts_voice,
+            start_in_dialog,
+        )?;
         Controller::new(harness, interaction).run(config)?;
     } else {
         let harness = CodexHarness::spawn()?;
@@ -76,7 +84,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "voice-dev {}\n\nUSAGE:\n    voice-dev [--cwd PATH] [--voice] [--voice-engine ENGINE] [--wake-phrase PHRASE]\n              [--no-speech] [--tts-voice NAME] [--speak] [--read-only]\n    voice-dev --voice-doctor\n\nVoice engines: auto (default), whisper, windows.\nRun scripts/setup-wsl-voice.sh once to install the higher-quality local Whisper engine.\nIn terminal mode, enter /quit to exit.",
+        "voice-dev {}\n\nUSAGE:\n    voice-dev [--cwd PATH] [--voice] [--voice-engine ENGINE] [--wake-phrase PHRASE]\n              [--start-in-dialog] [--no-speech] [--tts-voice NAME] [--speak] [--read-only]\n    voice-dev --voice-doctor\n\nVoice engines: auto (default), whisper, windows.\nThe first wake phrase starts a continuous dialog; say WAKE_PHRASE + 'go away' to close it.\nRun scripts/setup-wsl-voice.sh once to install the higher-quality local Whisper engine.\nIn terminal mode, enter /quit to exit.",
         env!("CARGO_PKG_VERSION")
     );
 }

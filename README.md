@@ -38,13 +38,29 @@ cargo run -- --voice-doctor
 
 The diagnostic prints the microphone state, active recognition engine, and installed TTS voices, then plays a chime and speaks a short sentence.
 
-Say “Computer” followed by an instruction:
+Say “Computer” followed by an instruction. The first wake phrase opens a continuous dialog:
 
 ```text
 Computer, review the authentication module and propose the next improvement.
 ```
 
-You can also say “Computer” by itself, wait for the listening prompt, and then dictate the instruction. Ambient speech without the wake phrase is ignored. Say “Computer, stop listening” to exit.
+You can also say “Computer” by itself, wait for the listening prompt, and then dictate the instruction. Once the dialog is active, follow-up turns do not need the wake phrase:
+
+```text
+Computer, review the authentication module.
+Add tests for the two failure cases you found.
+Now implement the smaller fix.
+```
+
+The microphone still closes while Codex is working and reopens after completion or when Codex requests input. Spoken notifications finish before listening resumes, preventing the synthesizer from becoming the next instruction.
+
+Dialog controls deliberately require the wake phrase:
+
+- “Computer, go away,” “Computer, stop listening,” or “Computer, end dialog” closes the dialog and returns to wake-word mode.
+- “Computer, start dialog” opens a dialog without submitting an instruction.
+- “Computer, quit voice dev” exits the companion completely.
+
+When the dialog is closed, ambient speech without the wake phrase is ignored. Use `--start-in-dialog` to begin listening conversationally as soon as the session starts.
 
 The preferred WSL adapter captures the default Windows/RDP microphone with a Rust WASAPI helper, detects the end of the utterance, converts it to 16 kHz mono audio, and transcribes it locally with `whisper.cpp`. Audio is deleted after transcription and is not sent to a cloud speech service. It listens only while waiting for an instruction or explicit feedback—not while Codex works.
 
@@ -69,6 +85,7 @@ Voice approvals accept only the exact phrases “approve once,” “deny,” an
 Other options:
 
 - `--wake-phrase "hey computer"` changes the phrase.
+- `--start-in-dialog` starts in continuous dialog mode without waiting for the first wake phrase.
 - `--voice-engine auto|whisper|windows` selects transcription.
 - `--no-speech` keeps alert sounds but disables spoken summaries.
 - `--tts-voice NAME` chooses an installed Windows voice; `--voice-doctor` lists them.

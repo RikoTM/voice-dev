@@ -292,6 +292,7 @@ pub struct LocalVoicePort {
     recognizer: Box<dyn SpeechRecognizer>,
     notifier: Notifier,
     wake_phrase: String,
+    dialog_active: bool,
 }
 
 pub fn run_wsl_voice_doctor() -> io::Result<()> {
@@ -342,6 +343,7 @@ impl LocalVoicePort {
         engine: VoiceEngine,
         speak: bool,
         tts_voice: Option<String>,
+        start_in_dialog: bool,
     ) -> io::Result<Self> {
         if std::env::var_os("WSL_INTEROP").is_none() {
             return Err(io::Error::new(
@@ -364,6 +366,7 @@ impl LocalVoicePort {
             recognizer,
             notifier: Notifier::with_voice(speak, tts_voice),
             wake_phrase: wake_phrase.into(),
+            dialog_active: start_in_dialog,
         })
     }
 
@@ -379,24 +382,31 @@ impl LocalVoicePort {
         }
     }
 
-    fn hear_wake_instruction(&mut self) -> io::Result<String> {
-        eprintln!(
-            "[listening] Say “{}” followed by an instruction.",
-            self.wake_phrase
-        );
+    fn hear_dialog_instruction(&mut self) -> io::Result<Option<String>> {
         loop {
+            if self.dialog_active {
+                eprintln!("[listening] Dialog active; listening for your next instruction.");
+            } else {
+                eprintln!("[listening] Say “{}” to start a dialog.", self.wake_phrase);
+            }
             let heard = self.hear()?;
-            match extract_wake_instruction(&heard, &self.wake_phrase) {
-                WakeResult::Ignored => {}
-                WakeResult::WakeOnly => {
+            match dialog_action(&heard, &self.wake_phrase, self.dialog_active) {
+                DialogAction::Ignore => {}
+                DialogAction::Start(instruction) => {
+                    self.dialog_active = true;
                     self.notifier
-                        .alert(AlertKind::Ready, "Listening for your instruction")?;
-                    let instruction = self.hear()?;
-                    if !instruction.trim().is_empty() {
-                        return Ok(instruction);
+                        .alert_without_speech(AlertKind::Ready, "Dialog started.")?;
+                    if let Some(instruction) = instruction {
+                        return Ok(Some(instruction));
                     }
                 }
-                WakeResult::Instruction(instruction) => return Ok(instruction),
+                DialogAction::Instruction(instruction) => return Ok(Some(instruction)),
+                DialogAction::End => {
+                    self.dialog_active = false;
+                    self.notifier
+                        .alert_without_speech(AlertKind::Ready, "Dialog closed.")?;
+                }
+                DialogAction::Quit => return Ok(None),
             }
         }
     }
@@ -433,14 +443,9 @@ impl LocalVoicePort {
 
 impl InteractionPort for LocalVoicePort {
     fn read_instruction(&mut self) -> io::Result<Option<String>> {
-        let instruction = self.hear_wake_instruction()?;
-        if matches!(
-            normalize_phrase(&instruction).as_str(),
-            "quit" | "exit" | "stop listening"
-        ) {
-            return Ok(Some("/quit".into()));
-        }
-        Ok(Some(instruction))
+        Ok(self
+            .hear_dialog_instruction()?
+            .or_else(|| Some("/quit".into())))
     }
 
     fn show_delta(&mut self, delta: &str) -> io::Result<()> {
@@ -465,7 +470,8 @@ impl InteractionPort for LocalVoicePort {
         let choice = if request.choices.is_empty() {
             None
         } else {
-            // Session-wide approval is intentionally withheld from the voice port. Phase 4 adds
+            // Session-wide approval is intentionally withheld from the voice port. The safe
+            // vocal-approval phase adds
             // risk classification and authenticated approval before broader grants are possible.
             let voice_choices = choices_for_voice(&request.choices);
             let prompt = match request.kind {
@@ -494,6 +500,72 @@ enum WakeResult {
     Ignored,
     WakeOnly,
     Instruction(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DialogAction {
+    Ignore,
+    Start(Option<String>),
+    Instruction(String),
+    End,
+    Quit,
+}
+
+fn dialog_action(value: &str, wake_phrase: &str, active: bool) -> DialogAction {
+    match extract_wake_instruction(value, wake_phrase) {
+        WakeResult::Ignored if active => DialogAction::Instruction(value.trim().to_owned()),
+        WakeResult::Ignored => DialogAction::Ignore,
+        WakeResult::WakeOnly => DialogAction::Start(None),
+        WakeResult::Instruction(instruction) => {
+            let normalized = normalize_phrase(&instruction);
+            if is_end_dialog_phrase(&normalized) {
+                DialogAction::End
+            } else if is_start_dialog_phrase(&normalized) {
+                DialogAction::Start(None)
+            } else if is_quit_phrase(&normalized) {
+                DialogAction::Quit
+            } else if active {
+                DialogAction::Instruction(instruction)
+            } else {
+                DialogAction::Start(Some(instruction))
+            }
+        }
+    }
+}
+
+fn is_start_dialog_phrase(value: &str) -> bool {
+    matches!(
+        value,
+        "start dialog"
+            | "start a dialog"
+            | "begin dialog"
+            | "begin a dialog"
+            | "come here"
+            | "lets talk"
+            | "let us talk"
+    )
+}
+
+fn is_end_dialog_phrase(value: &str) -> bool {
+    matches!(
+        value,
+        "go away"
+            | "stop listening"
+            | "end dialog"
+            | "end the dialog"
+            | "close dialog"
+            | "close the dialog"
+            | "stand by"
+            | "standby"
+            | "go to sleep"
+    )
+}
+
+fn is_quit_phrase(value: &str) -> bool {
+    matches!(
+        value,
+        "quit" | "exit" | "quit voice dev" | "exit voice dev" | "shut down"
+    )
 }
 
 fn extract_wake_instruction(value: &str, wake_phrase: &str) -> WakeResult {
@@ -552,7 +624,8 @@ fn choices_for_voice(choices: &[Choice]) -> Vec<Choice> {
 #[cfg(test)]
 mod tests {
     use super::{
-        choices_for_voice, extract_wake_instruction, normalize_phrase, Choice, WakeResult,
+        choices_for_voice, dialog_action, extract_wake_instruction, normalize_phrase, Choice,
+        DialogAction, WakeResult,
     };
 
     #[test]
@@ -610,5 +683,45 @@ mod tests {
         assert_eq!(VoiceEngine::parse("whisper"), Ok(VoiceEngine::Whisper));
         assert_eq!(VoiceEngine::parse("windows"), Ok(VoiceEngine::Windows));
         assert!(VoiceEngine::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn first_wake_instruction_starts_dialog() {
+        assert_eq!(
+            dialog_action("Computer, review this repository", "computer", false),
+            DialogAction::Start(Some("review this repository".into()))
+        );
+    }
+
+    #[test]
+    fn active_dialog_accepts_follow_up_without_wake_phrase() {
+        assert_eq!(
+            dialog_action("now add the missing tests", "computer", true),
+            DialogAction::Instruction("now add the missing tests".into())
+        );
+    }
+
+    #[test]
+    fn wake_phrase_can_close_dialog_without_quitting() {
+        assert_eq!(
+            dialog_action("Computer, go away", "computer", true),
+            DialogAction::End
+        );
+        assert_eq!(
+            dialog_action("Computer stop listening", "computer", true),
+            DialogAction::End
+        );
+    }
+
+    #[test]
+    fn dialog_control_requires_wake_phrase() {
+        assert_eq!(
+            dialog_action("go away", "computer", true),
+            DialogAction::Instruction("go away".into())
+        );
+        assert_eq!(
+            dialog_action("Computer quit voice dev", "computer", true),
+            DialogAction::Quit
+        );
     }
 }

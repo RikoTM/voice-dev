@@ -17,12 +17,20 @@ impl Notifier {
     }
 
     pub fn alert(&self, kind: AlertKind, message: &str) -> io::Result<()> {
+        self.emit(kind, message, self.speak)
+    }
+
+    pub fn alert_without_speech(&self, kind: AlertKind, message: &str) -> io::Result<()> {
+        self.emit(kind, message, false)
+    }
+
+    fn emit(&self, kind: AlertKind, message: &str, speak_message: bool) -> io::Result<()> {
         // The terminal bell is a dependency-free audio alert and remains useful over SSH.
         print!("\x07");
         io::stdout().flush()?;
         eprintln!("\n[{}] {message}", label(kind));
         play_alert(kind);
-        if self.speak {
+        if speak_message {
             speak(message, self.voice.as_deref());
         }
         Ok(())
@@ -77,6 +85,9 @@ fn speak(message: &str, voice: Option<&str>) {
             if let Some(mut input) = child.stdin.take() {
                 let _ = input.write_all(message.as_bytes());
             }
+            // Continuous dialog reopens the microphone as soon as an alert returns. Waiting here
+            // prevents the synthesizer from being mistaken for the next user instruction.
+            let _ = child.wait();
         }
         return;
     }

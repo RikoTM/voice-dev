@@ -26,7 +26,9 @@ Acceptance criteria:
 
 Branch: `phase/02-local-voice`
 
-Status: implemented; local Whisper field verification in progress
+Increment branch: `phase/02-dialog-mode`
+
+Status: implemented; continuous-dialog field verification in progress
 
 Scope:
 
@@ -38,6 +40,9 @@ Scope:
 - Capture the Windows/RDP default microphone through a small Rust CPAL/WASAPI helper.
 - Prefer local `whisper.cpp` transcription with a verified quantized English model, while preserving the Windows recognizer as a zero-setup fallback.
 - Keep recognition and speech output replaceable without controller changes.
+- Treat the first wake phrase as the start of a continuous dialog so follow-up turns do not need the wake phrase.
+- Require the wake phrase for dialog controls such as start, go away, stop listening, and quit.
+- Finish speech output before reopening the microphone to prevent self-transcription.
 
 Acceptance criteria:
 
@@ -46,6 +51,8 @@ Acceptance criteria:
 - The microphone is not consuming conversational input while the harness is working.
 - The completion alert is audible from WSL through the Windows/RDP audio path.
 - Terminal mode remains available as a diagnostic fallback.
+- A dialog can be opened and closed entirely by voice without terminating the Codex session.
+- Closing a dialog returns to wake-word filtering; it does not exit the companion.
 
 Implemented local transcription pipeline:
 
@@ -55,30 +62,52 @@ Implemented local transcription pipeline:
 4. Transcribe locally with the official prebuilt `whisper.cpp` CLI and `small.en-q5_1` model.
 5. Detect the wake phrase from the local transcript.
 
-The current Windows OS voice is explicitly provisional. `--no-speech` preserves distinct alert sounds without synthesized speech, and `--tts-voice` allows selection among installed voices. A bundled neural TTS backend remains in Phase 6 polish so it can be evaluated and packaged independently of recognition.
+The current Windows OS voice is explicitly provisional. `--no-speech` preserves distinct alert sounds without synthesized speech, and `--tts-voice` allows selection among installed voices. A bundled neural TTS backend remains in the daily-use phase so it can be evaluated and packaged independently of recognition.
 
-## Phase 3 — Reliable harness parity and Claude
+## Phase 3 — Codex progress and checkpoints
 
-Branch: `phase/03-claude-adapter`
+Branch: `phase/03-codex-checkpoints`
 
 Status: planned
 
 Scope:
 
-- Add `ClaudeHarness` behind the existing `Harness` trait.
-- Prefer Claude Code's `stream-json` CLI plus hooks so personal Claude Code authentication can be reused.
-- Normalize completion, failure, question, permission, progress, and cancellation events.
-- Add session persistence and recovery after either harness exits unexpectedly.
+- Add configurable elapsed-time checkpoints while a Codex turn is running.
+- Announce completion, failure, and attention requests immediately regardless of the checkpoint cadence.
+- Include elapsed time and the latest concise Codex status in a checkpoint without reading the full streamed response aloud.
+- Allow a user to disable checkpoints or choose a practical interval from the command line.
+- Keep notification timing in the controller/interaction boundary rather than the Codex protocol adapter.
 
 Acceptance criteria:
 
-- The same interaction port can select Codex or Claude without behavior changes.
-- Follow-up turns resume the correct provider session.
-- Provider-specific payloads do not escape their harness adapter.
+- A long-running Codex turn produces an audible checkpoint at the configured interval.
+- Checkpoints do not interrupt or restart the active Codex turn.
+- A completion or permission request alerts immediately rather than waiting for the next checkpoint.
+- The same behavior works in terminal and local voice modes.
 
-## Phase 4 — Safe vocal approvals
+## Phase 4 — Codex session resilience
 
-Branch: `phase/04-safe-voice-approvals`
+Branch: `phase/04-codex-session-resilience`
+
+Status: planned
+
+Scope:
+
+- Persist the active repository, Codex thread identifier, and companion session metadata locally.
+- Resume an existing Codex thread after restarting the companion.
+- Detect an unexpected App Server exit and provide a clear recovery path.
+- Add explicit new-session, resume-session, and forget-session controls.
+- Preserve provider-neutral session storage so another harness can adopt it later.
+
+Acceptance criteria:
+
+- Restarting `voice-dev` can resume the selected Codex conversation.
+- A stale or unavailable thread fails safely and offers a new session without losing local metadata.
+- Session data never stores ChatGPT credentials or App Server authentication material.
+
+## Phase 5 — Safe vocal approvals
+
+Branch: `phase/05-safe-voice-approvals`
 
 Status: planned
 
@@ -96,9 +125,9 @@ Acceptance criteria:
 - Voice approvals default to one operation, never permanent access.
 - Destructive, credential, publish, deployment, and broad-permission operations cannot be approved by voice.
 
-## Phase 5 — Remote conversation
+## Phase 6 — Remote conversation
 
-Branch: `phase/05-remote-control`
+Branch: `phase/06-remote-control`
 
 Status: planned
 
@@ -135,9 +164,9 @@ Acceptance criteria:
 
 This provides a `/rc`-style experience while keeping the companion—not the coding harness—as the remote security boundary.
 
-## Phase 6 — Daily-use polish
+## Phase 7 — Daily-use polish
 
-Branch: `phase/06-daily-use`
+Branch: `phase/07-daily-use`
 
 Status: planned
 
@@ -153,3 +182,24 @@ Acceptance criteria:
 - The companion can run throughout a normal workday without accumulating stale sessions or audio processes.
 - Microphone state and the active repository are always visible.
 - Crash recovery and computer sleep do not lose the conversation mapping.
+
+## Phase 8 — Additional harness adapters
+
+Branch: `phase/08-harness-adapters`
+
+Status: deferred
+
+Codex remains the only active harness target through the preceding phases. Once its local and remote conversational workflows are mature, add other harnesses behind the existing `Harness` trait, beginning with Claude Code.
+
+Scope:
+
+- Add `ClaudeHarness` without changing the controller or interaction ports.
+- Prefer Claude Code's supported streaming interface and hooks so its existing authentication can be reused.
+- Normalize completion, failure, question, permission, progress, cancellation, and session-resume behavior.
+- Document capability differences rather than forcing false parity between harnesses.
+
+Acceptance criteria:
+
+- The same local and remote interaction ports can select Codex or Claude.
+- Follow-up turns resume the correct provider session.
+- Provider-specific payloads do not escape their harness adapter.
