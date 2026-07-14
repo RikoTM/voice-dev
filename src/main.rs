@@ -5,7 +5,7 @@ use voice_dev::controller::Controller;
 use voice_dev::domain::{SandboxMode, SessionConfig};
 use voice_dev::harness::codex::CodexHarness;
 use voice_dev::interaction::{run_wsl_voice_doctor, LocalVoicePort, TerminalPort, VoiceEngine};
-use voice_dev::notification::TtsProgram;
+use voice_dev::notification::{validate_kokoro_speed, TtsBackend, TtsEngine, TtsProgram};
 
 fn main() -> ExitCode {
     match run() {
@@ -25,6 +25,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut voice_engine = VoiceEngine::Auto;
     let mut voice_speech = true;
     let mut tts_voice = None;
+    let mut tts_engine = TtsEngine::Auto;
+    let mut kokoro_voice = "af_maple".to_owned();
+    let mut kokoro_speed = 1.0;
     let mut tts_program = None;
     let mut tts_args = Vec::new();
     let mut speak_responses = None;
@@ -53,6 +56,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--start-in-dialog" => start_in_dialog = true,
             "--tts-voice" => {
                 tts_voice = Some(args.next().ok_or("--tts-voice requires a name")?);
+            }
+            "--tts-engine" => {
+                tts_engine = TtsEngine::parse(&args.next().ok_or("--tts-engine requires a name")?)?;
+            }
+            "--kokoro-voice" => {
+                kokoro_voice = args.next().ok_or("--kokoro-voice requires a name or ID")?;
+            }
+            "--kokoro-speed" => {
+                let value = args.next().ok_or("--kokoro-speed requires a number")?;
+                kokoro_speed = validate_kokoro_speed(
+                    value
+                        .parse()
+                        .map_err(|_| "--kokoro-speed must be a number between 0.5 and 2.0")?,
+                )?;
             }
             "--tts-program" => {
                 tts_program = Some(PathBuf::from(
@@ -86,6 +103,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         args: tts_args,
     });
     let speak_responses = speak_responses.unwrap_or(voice || speak);
+    let speech_requested = speak || speak_responses || (voice && voice_speech);
+    let tts = if speech_requested {
+        TtsBackend::select(
+            tts_engine,
+            tts_voice,
+            &kokoro_voice,
+            kokoro_speed,
+            tts_program,
+        )?
+    } else {
+        TtsBackend::Windows { voice: tts_voice }
+    };
+    if speech_requested {
+        eprintln!("[tts] engine: {}", tts.description());
+    }
 
     let config = SessionConfig { cwd, sandbox };
     if voice {
@@ -94,15 +126,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             wake_phrase,
             voice_engine,
             voice_speech,
-            tts_voice,
-            tts_program,
+            tts,
             start_in_dialog,
             speak_responses,
         )?;
         Controller::new(harness, interaction).run(config)?;
     } else {
         let harness = CodexHarness::spawn()?;
-        let interaction = TerminalPort::new(speak, speak_responses, tts_voice, tts_program);
+        let interaction = TerminalPort::new(speak, speak_responses, tts);
         Controller::new(harness, interaction).run(config)?;
     }
     Ok(())
@@ -110,7 +141,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "voice-dev {}\n\nUSAGE:\n    voice-dev [--cwd PATH] [--voice] [--voice-engine ENGINE] [--wake-phrase PHRASE]\n              [--start-in-dialog] [--speak-responses|--no-speak-responses] [--no-speech]\n              [--tts-voice NAME] [--tts-program PATH] [--tts-arg VALUE] [--speak] [--read-only]\n    voice-dev --voice-doctor\n\nVoice engines: auto (default), whisper, windows.\nThe first wake phrase starts a continuous dialog; say WAKE_PHRASE + 'go away' to close it.\nSpoken responses default on in voice mode. An external TTS program reads UTF-8 text from stdin.\nRun scripts/setup-wsl-voice.sh once to install the higher-quality local Whisper engine.\nIn terminal mode, enter /quit to exit.",
+        "voice-dev {}\n\nUSAGE:\n    voice-dev [--cwd PATH] [--voice] [--voice-engine ENGINE] [--wake-phrase PHRASE]\n              [--start-in-dialog] [--speak-responses|--no-speak-responses] [--no-speech]\n              [--tts-engine ENGINE] [--tts-voice NAME] [--kokoro-voice NAME|ID]\n              [--kokoro-speed RATE] [--tts-program PATH] [--tts-arg VALUE] [--speak] [--read-only]\n    voice-dev --voice-doctor\n\nVoice engines: auto (default), whisper, windows.\nTTS engines: auto (Kokoro when installed), kokoro, windows.\nThe first wake phrase starts a continuous dialog; say WAKE_PHRASE + 'go away' to close it.\nSpoken responses default on in voice mode. An external TTS program reads UTF-8 text from stdin.\nRun scripts/setup-wsl-voice.sh for local Whisper and scripts/setup-kokoro.sh for local neural speech.\nIn terminal mode, enter /quit to exit.",
         env!("CARGO_PKG_VERSION")
     );
 }

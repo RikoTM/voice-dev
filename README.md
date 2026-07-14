@@ -2,7 +2,7 @@
 
 `voice-dev` is a conversational companion for coding harnesses. The first target is Codex, but its core types intentionally do not mention Codex, microphones, or terminals.
 
-The current milestone adds a hands-free WSL/Windows voice loop to the Codex App Server foundation. Local `whisper.cpp` transcription is the preferred engine; the original Windows recognizer remains available as a zero-setup fallback. Terminal mode remains available for diagnostics.
+The current milestone adds a hands-free WSL/Windows voice loop to the Codex App Server foundation. Local `whisper.cpp` transcription and local Kokoro neural speech are the preferred engines; the original Windows recognizer and voice remain available as zero-setup fallbacks. Terminal mode remains available for diagnostics.
 
 ## Run
 
@@ -24,7 +24,13 @@ Install the local Whisper runtime once. This builds a small Rust/WASAPI capture 
 ./scripts/setup-wsl-voice.sh
 ```
 
-The runtime is installed in Windows local app data rather than committed to the repository. Then run hands-free WSL voice mode:
+Install local Kokoro speech once. This downloads verified official sherpa-onnx Windows binaries and the 147 MB quantized Kokoro model. It does not install or use Python:
+
+```sh
+./scripts/setup-kokoro.sh
+```
+
+Both runtimes are installed in Windows local app data rather than committed to the repository. Once Kokoro is present, `--tts-engine auto` selects it instead of Windows `System.Speech`. Then run hands-free WSL voice mode:
 
 ```sh
 cargo run -- --voice --cwd /path/to/project
@@ -78,10 +84,19 @@ The preferred WSL adapter captures the default Windows/RDP microphone with a Rus
 
 If the Whisper runtime is absent, `--voice-engine auto` falls back to the installed Windows recognizer. Use `--voice-engine whisper` to require Whisper or `--voice-engine windows` to force the legacy recognizer.
 
-Completion, attention, and error chimes plus optional spoken summaries are routed through Windows so they follow RDP audio redirection. Windows speech output remains an interim backend. To avoid it while retaining alerts, use `--no-speech`. You can select an installed voice, for example:
+Completion, attention, and error chimes plus optional spoken summaries are routed through Windows so they follow RDP audio redirection. To avoid speech while retaining alerts, use `--no-speech`.
+
+Kokoro offers three English voices in the installed model. `af_maple` is the default; `af_sol` and British female `bf_vale` are also available. Numeric speaker IDs `0-102` can select every voice in the multilingual model:
 
 ```sh
-cargo run -- --voice --tts-voice "Microsoft Zira Desktop"
+cargo run -- --voice --tts-engine kokoro --kokoro-voice af_sol
+cargo run -- --voice --kokoro-voice bf_vale --kokoro-speed 1.1
+```
+
+Use `--tts-engine windows` to force the zero-install Windows voice. Select an installed Windows voice, for example:
+
+```sh
+cargo run -- --voice --tts-engine windows --tts-voice "Microsoft Zira Desktop"
 ```
 
 For another speech engine, `--tts-program PATH` launches an executable directly, passes any repeated `--tts-arg VALUE` arguments, and writes UTF-8 text to its standard input. The program must play the speech synchronously and exit when playback finishes. No shell is involved.
@@ -112,6 +127,9 @@ Other options:
 - `--no-speak-responses` keeps completion alerts without reading response content.
 - `--voice-engine auto|whisper|windows` selects transcription.
 - `--no-speech` keeps alert sounds but disables spoken summaries.
+- `--tts-engine auto|kokoro|windows` selects speech synthesis; auto prefers installed Kokoro.
+- `--kokoro-voice af_maple|af_sol|bf_vale|ID` selects a Kokoro speaker.
+- `--kokoro-speed 0.5..2.0` changes Kokoro's speaking rate.
 - `--tts-voice NAME` chooses an installed Windows voice; `--voice-doctor` lists them.
 - `--tts-program PATH` and repeated `--tts-arg VALUE` use an external synchronous TTS player.
 - `--speak` enables operating-system speech in terminal mode.

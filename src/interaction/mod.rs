@@ -3,7 +3,7 @@ mod voice;
 pub use voice::{run_wsl_voice_doctor, LocalVoicePort, VoiceEngine};
 
 use crate::domain::{AlertKind, AttentionRequest, AttentionResponse};
-use crate::notification::TtsProgram;
+use crate::notification::TtsBackend;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -22,14 +22,9 @@ pub struct TerminalPort {
 }
 
 impl TerminalPort {
-    pub fn new(
-        speak: bool,
-        speak_responses: bool,
-        voice: Option<String>,
-        tts_program: Option<TtsProgram>,
-    ) -> Self {
+    pub fn new(speak: bool, speak_responses: bool, tts: TtsBackend) -> Self {
         Self {
-            notifier: crate::notification::Notifier::with_tts(speak, voice, tts_program),
+            notifier: crate::notification::Notifier::with_tts(speak, tts),
             speak_responses,
         }
     }

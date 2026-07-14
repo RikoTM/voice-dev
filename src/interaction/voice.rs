@@ -2,7 +2,7 @@ use super::InteractionPort;
 use crate::domain::{
     AlertKind, AttentionKind, AttentionRequest, AttentionResponse, Choice, Question,
 };
-use crate::notification::{Notifier, TtsProgram};
+use crate::notification::{Notifier, TtsBackend, TtsEngine};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -330,7 +330,9 @@ pub fn run_wsl_voice_doctor() -> io::Result<()> {
     } else {
         println!("voice-engine=Windows System.Speech (fallback)");
     }
-    Notifier::new(true).alert(
+    let tts = TtsBackend::select(TtsEngine::Auto, None, "af_maple", 1.0, None)?;
+    println!("tts-engine={}", tts.description());
+    Notifier::with_tts(true, tts).alert(
         AlertKind::Ready,
         "Voice Dev can reach Windows audio and speech services.",
     )?;
@@ -343,8 +345,7 @@ impl LocalVoicePort {
         wake_phrase: impl Into<String>,
         engine: VoiceEngine,
         speak: bool,
-        tts_voice: Option<String>,
-        tts_program: Option<TtsProgram>,
+        tts: TtsBackend,
         start_in_dialog: bool,
         speak_responses: bool,
     ) -> io::Result<Self> {
@@ -367,7 +368,7 @@ impl LocalVoicePort {
         eprintln!("[voice] recognition engine: {}", recognizer.name());
         Ok(Self {
             recognizer,
-            notifier: Notifier::with_tts(speak, tts_voice, tts_program),
+            notifier: Notifier::with_tts(speak, tts),
             wake_phrase: wake_phrase.into(),
             dialog_active: start_in_dialog,
             speak_responses,

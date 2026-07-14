@@ -1,7 +1,10 @@
 use crate::domain::AlertKind;
+use std::env;
+use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 pub struct TtsProgram {
@@ -9,27 +12,194 @@ pub struct TtsProgram {
     pub args: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TtsEngine {
+    #[default]
+    Auto,
+    Kokoro,
+    Windows,
+}
+
+impl TtsEngine {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "kokoro" => Ok(Self::Kokoro),
+            "windows" | "system" => Ok(Self::Windows),
+            _ => Err(format!(
+                "unknown TTS engine {value:?}; expected auto, kokoro, or windows"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum TtsBackend {
+    Windows { voice: Option<String> },
+    Kokoro(KokoroTts),
+    Program(TtsProgram),
+}
+
+impl TtsBackend {
+    pub fn select(
+        engine: TtsEngine,
+        windows_voice: Option<String>,
+        kokoro_voice: &str,
+        kokoro_speed: f32,
+        program: Option<TtsProgram>,
+    ) -> io::Result<Self> {
+        if let Some(program) = program {
+            return Ok(Self::Program(program));
+        }
+
+        match engine {
+            TtsEngine::Windows => Ok(Self::Windows {
+                voice: windows_voice,
+            }),
+            TtsEngine::Auto => {
+                let sid = kokoro_speaker_id(kokoro_voice)?;
+                Ok(KokoroTts::discover(sid, kokoro_speed)
+                    .map(Self::Kokoro)
+                    .unwrap_or(Self::Windows {
+                        voice: windows_voice,
+                    }))
+            }
+            TtsEngine::Kokoro => {
+                let sid = kokoro_speaker_id(kokoro_voice)?;
+                KokoroTts::discover(sid, kokoro_speed)
+                    .map(Self::Kokoro)
+                    .ok_or_else(KokoroTts::missing_runtime_error)
+            }
+        }
+    }
+
+    pub fn description(&self) -> String {
+        match self {
+            Self::Windows { voice: Some(voice) } => format!("Windows System.Speech ({voice})"),
+            Self::Windows { voice: None } => "Windows System.Speech".to_owned(),
+            Self::Kokoro(tts) => format!(
+                "local Kokoro (voice {}, speed {})",
+                kokoro_speaker_name(tts.sid),
+                tts.speed
+            ),
+            Self::Program(program) => format!("external program {}", program.path.display()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct KokoroTts {
+    executable: PathBuf,
+    model_dir: PathBuf,
+    sid: i32,
+    speed: f32,
+}
+
+impl KokoroTts {
+    fn discover(sid: i32, speed: f32) -> Option<Self> {
+        let runtime = voice_runtime_dir()?;
+        let executable = configured_path(
+            "VOICE_DEV_KOKORO_EXE",
+            runtime.join("kokoro/bin/sherpa-onnx-offline-tts.exe"),
+        );
+        let model_dir = configured_path(
+            "VOICE_DEV_KOKORO_MODEL_DIR",
+            runtime.join("kokoro/kokoro-int8-multi-lang-v1_1"),
+        );
+        let required = [
+            executable.as_path(),
+            &model_dir.join("model.int8.onnx"),
+            &model_dir.join("voices.bin"),
+            &model_dir.join("tokens.txt"),
+            &model_dir.join("espeak-ng-data"),
+            &model_dir.join("lexicon-us-en.txt"),
+            &model_dir.join("lexicon-zh.txt"),
+        ];
+        required.iter().all(|path| path.exists()).then_some(Self {
+            executable,
+            model_dir,
+            sid,
+            speed,
+        })
+    }
+
+    fn missing_runtime_error() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "the local Kokoro runtime is not installed; run scripts/setup-kokoro.sh",
+        )
+    }
+
+    fn speak(&self, message: &str) -> io::Result<()> {
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let wav = env::temp_dir().join(format!("voice-dev-tts-{}-{id}.wav", std::process::id()));
+        let windows_wav = windows_path(&wav)?;
+        let model = windows_path(&self.model_dir.join("model.int8.onnx"))?;
+        let voices = windows_path(&self.model_dir.join("voices.bin"))?;
+        let tokens = windows_path(&self.model_dir.join("tokens.txt"))?;
+        let data_dir = windows_path(&self.model_dir.join("espeak-ng-data"))?;
+        let us_lexicon = windows_path(&self.model_dir.join("lexicon-us-en.txt"))?;
+        let zh_lexicon = windows_path(&self.model_dir.join("lexicon-zh.txt"))?;
+        let inverse_speed = 1.0 / self.speed;
+
+        let output = Command::new(&self.executable)
+            .current_dir(self.executable.parent().unwrap_or_else(|| Path::new(".")))
+            .args([
+                "--debug=0".to_owned(),
+                "--print-args=false".to_owned(),
+                format!("--kokoro-model={model}"),
+                format!("--kokoro-voices={voices}"),
+                format!("--kokoro-tokens={tokens}"),
+                format!("--kokoro-data-dir={data_dir}"),
+                format!("--kokoro-lexicon={us_lexicon},{zh_lexicon}"),
+                format!("--kokoro-length-scale={inverse_speed}"),
+                "--num-threads=2".to_owned(),
+                format!("--sid={}", self.sid),
+                format!("--output-filename={windows_wav}"),
+                message.to_owned(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("could not start local Kokoro TTS: {error}"),
+                )
+            })?;
+        if !output.status.success() {
+            let _ = fs::remove_file(&wav);
+            return Err(io::Error::other(format!(
+                "local Kokoro TTS failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+
+        let playback = play_windows_wave(&windows_wav);
+        let _ = fs::remove_file(&wav);
+        playback
+    }
+}
+
 pub struct Notifier {
     speak: bool,
-    voice: Option<String>,
-    tts_program: Option<TtsProgram>,
+    tts: TtsBackend,
 }
 
 impl Notifier {
     pub fn new(speak: bool) -> Self {
         Self {
             speak,
-            voice: None,
-            tts_program: None,
+            tts: TtsBackend::Windows { voice: None },
         }
     }
 
-    pub fn with_tts(speak: bool, voice: Option<String>, tts_program: Option<TtsProgram>) -> Self {
-        Self {
-            speak,
-            voice,
-            tts_program,
-        }
+    pub fn with_tts(speak: bool, tts: TtsBackend) -> Self {
+        Self { speak, tts }
     }
 
     pub fn alert(&self, kind: AlertKind, message: &str) -> io::Result<()> {
@@ -45,13 +215,12 @@ impl Notifier {
     }
 
     fn emit(&self, kind: AlertKind, message: &str, speak_message: bool) -> io::Result<()> {
-        // The terminal bell is a dependency-free audio alert and remains useful over SSH.
         print!("\x07");
         io::stdout().flush()?;
         eprintln!("\n[{}] {message}", label(kind));
         play_alert(kind);
         if speak_message {
-            speak(message, self.voice.as_deref(), self.tts_program.as_ref())?;
+            speak(message, &self.tts)?;
         }
         Ok(())
     }
@@ -59,7 +228,7 @@ impl Notifier {
 
 fn play_alert(kind: AlertKind) {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WSL_INTEROP").is_some() {
+    if env::var_os("WSL_INTEROP").is_some() {
         let wave = match kind {
             AlertKind::Ready => r"C:\Windows\Media\chimes.wav",
             AlertKind::Working => r"C:\Windows\Media\Windows Background.wav",
@@ -67,16 +236,7 @@ fn play_alert(kind: AlertKind) {
             AlertKind::Attention => r"C:\Windows\Media\Windows Ding.wav",
             AlertKind::Error => r"C:\Windows\Media\Windows Error.wav",
         };
-        let script = format!(
-            "(New-Object Media.SoundPlayer '{}').PlaySync()",
-            wave.replace('`', "``").replace('\'', "''")
-        );
-        let _ = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = play_windows_wave(wave);
     }
 }
 
@@ -90,39 +250,47 @@ fn label(kind: AlertKind) -> &'static str {
     }
 }
 
-fn speak(message: &str, voice: Option<&str>, tts_program: Option<&TtsProgram>) -> io::Result<()> {
-    if let Some(tts) = tts_program {
-        let mut child = Command::new(&tts.path)
-            .args(&tts.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "could not start TTS program {}: {error}",
-                        tts.path.display()
-                    ),
-                )
-            })?;
-        if let Some(mut input) = child.stdin.take() {
-            input.write_all(message.as_bytes())?;
-        }
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
-            return Err(io::Error::other(format!(
-                "TTS program {} failed: {}",
-                tts.path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        return Ok(());
+fn speak(message: &str, tts: &TtsBackend) -> io::Result<()> {
+    match tts {
+        TtsBackend::Program(tts) => speak_program(message, tts),
+        TtsBackend::Kokoro(tts) => tts.speak(message),
+        TtsBackend::Windows { voice } => speak_system(message, voice.as_deref()),
     }
+}
 
+fn speak_program(message: &str, tts: &TtsProgram) -> io::Result<()> {
+    let mut child = Command::new(&tts.path)
+        .args(&tts.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "could not start TTS program {}: {error}",
+                    tts.path.display()
+                ),
+            )
+        })?;
+    if let Some(mut input) = child.stdin.take() {
+        input.write_all(message.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "TTS program {} failed: {}",
+            tts.path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn speak_system(message: &str, voice: Option<&str>) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WSL_INTEROP").is_some() {
+    if env::var_os("WSL_INTEROP").is_some() {
         const SCRIPT: &str = "Add-Type -AssemblyName System.Speech; $text = [Console]::In.ReadToEnd(); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; if ($env:VOICE_DEV_TTS_VOICE) { $speaker.SelectVoice($env:VOICE_DEV_TTS_VOICE) }; $speaker.Speak($text)";
         if let Ok(mut child) = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
@@ -135,8 +303,6 @@ fn speak(message: &str, voice: Option<&str>, tts_program: Option<&TtsProgram>) -
             if let Some(mut input) = child.stdin.take() {
                 let _ = input.write_all(message.as_bytes());
             }
-            // Continuous dialog reopens the microphone as soon as an alert returns. Waiting here
-            // prevents the synthesizer from being mistaken for the next user instruction.
             let _ = child.wait();
         }
         return Ok(());
@@ -168,9 +334,124 @@ fn speak(message: &str, voice: Option<&str>, tts_program: Option<&TtsProgram>) -
     Ok(())
 }
 
+fn play_windows_wave(wave: &str) -> io::Result<()> {
+    const SCRIPT: &str = "(New-Object Media.SoundPlayer $env:VOICE_DEV_TTS_WAV).PlaySync()";
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("VOICE_DEV_TTS_WAV", wave)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "Windows audio playback failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn voice_runtime_dir() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("VOICE_DEV_RUNTIME") {
+        return Some(PathBuf::from(path));
+    }
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Out.Write($env:LOCALAPPDATA + '\\voice-dev')",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let windows = String::from_utf8_lossy(&output.stdout);
+    let converted = Command::new("wslpath")
+        .args(["-u", windows.trim()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    converted
+        .status
+        .success()
+        .then(|| PathBuf::from(String::from_utf8_lossy(&converted.stdout).trim().to_owned()))
+}
+
+fn configured_path(variable: &str, fallback: PathBuf) -> PathBuf {
+    env::var_os(variable).map(PathBuf::from).unwrap_or(fallback)
+}
+
+fn windows_path(path: &Path) -> io::Result<String> {
+    let value = path.to_string_lossy();
+    if value.starts_with("\\\\") || value.as_bytes().get(1) == Some(&b':') {
+        return Ok(value.into_owned());
+    }
+    let output = Command::new("wslpath")
+        .args(["-w", value.as_ref()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "could not convert WSL path for Windows: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn kokoro_speaker_id(value: &str) -> io::Result<i32> {
+    let normalized = value.trim().to_ascii_lowercase();
+    let sid = match normalized.as_str() {
+        "af_maple" | "maple" => 0,
+        "af_sol" | "sol" => 1,
+        "bf_vale" | "vale" => 2,
+        _ => normalized.parse::<i32>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unknown Kokoro voice {value:?}; expected af_maple, af_sol, bf_vale, or speaker ID 0-102"
+                ),
+            )
+        })?,
+    };
+    if !(0..=102).contains(&sid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Kokoro speaker ID must be between 0 and 102",
+        ));
+    }
+    Ok(sid)
+}
+
+fn kokoro_speaker_name(sid: i32) -> String {
+    match sid {
+        0 => "af_maple".to_owned(),
+        1 => "af_sol".to_owned(),
+        2 => "bf_vale".to_owned(),
+        _ => sid.to_string(),
+    }
+}
+
+pub fn validate_kokoro_speed(speed: f32) -> Result<f32, String> {
+    if speed.is_finite() && (0.5..=2.0).contains(&speed) {
+        Ok(speed)
+    } else {
+        Err("--kokoro-speed must be a number between 0.5 and 2.0".to_owned())
+    }
+}
+
 #[cfg(all(test, target_family = "unix"))]
 mod tests {
-    use super::{speak, TtsProgram};
+    use super::{
+        kokoro_speaker_id, speak, validate_kokoro_speed, TtsBackend, TtsEngine, TtsProgram,
+    };
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -181,16 +462,36 @@ mod tests {
             .find(|candidate| Path::new(candidate).exists())
             .expect("tee is required for this test");
         let output = tempfile::NamedTempFile::new().unwrap();
-        let program = TtsProgram {
+        let backend = TtsBackend::Program(TtsProgram {
             path: PathBuf::from(tee),
             args: vec![output.path().to_string_lossy().into_owned()],
-        };
+        });
 
-        speak("A natural voice test.", None, Some(&program)).unwrap();
+        speak("A natural voice test.", &backend).unwrap();
 
         assert_eq!(
             fs::read_to_string(output.path()).unwrap(),
             "A natural voice test."
         );
+    }
+
+    #[test]
+    fn kokoro_accepts_named_and_numeric_speakers() {
+        assert_eq!(kokoro_speaker_id("af_maple").unwrap(), 0);
+        assert_eq!(kokoro_speaker_id("Sol").unwrap(), 1);
+        assert_eq!(kokoro_speaker_id("102").unwrap(), 102);
+        assert!(kokoro_speaker_id("103").is_err());
+        assert!(kokoro_speaker_id("unknown").is_err());
+    }
+
+    #[test]
+    fn parses_tts_engines_and_validates_kokoro_speed() {
+        assert_eq!(TtsEngine::parse("auto").unwrap(), TtsEngine::Auto);
+        assert_eq!(TtsEngine::parse("kokoro").unwrap(), TtsEngine::Kokoro);
+        assert_eq!(TtsEngine::parse("windows").unwrap(), TtsEngine::Windows);
+        assert!(TtsEngine::parse("cloud").is_err());
+        assert_eq!(validate_kokoro_speed(1.1).unwrap(), 1.1);
+        assert!(validate_kokoro_speed(0.49).is_err());
+        assert!(validate_kokoro_speed(f32::NAN).is_err());
     }
 }

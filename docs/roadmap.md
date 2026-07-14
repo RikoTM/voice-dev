@@ -26,9 +26,9 @@ Acceptance criteria:
 
 Branch: `phase/02-local-voice`
 
-Increment branch: `phase/02-dialog-mode`
+Increment branches: `phase/02-dialog-mode`, `phase/02-kokoro-tts`
 
-Status: implemented; continuous-dialog field verification in progress
+Status: implemented and field-tested
 
 Scope:
 
@@ -46,6 +46,7 @@ Scope:
 - Announce approval requests concisely and disclose the command/reason only when asked.
 - Allow Codex response narration to be enabled independently from other spoken alerts.
 - Support an external TTS program over a simple UTF-8 standard-input contract.
+- Prefer local Kokoro neural speech through a pinned, checksum-verified, Python-free sherpa-onnx runtime.
 
 Acceptance criteria:
 
@@ -56,6 +57,7 @@ Acceptance criteria:
 - Terminal mode remains available as a diagnostic fallback.
 - A dialog can be opened and closed entirely by voice without terminating the Codex session.
 - Closing a dialog returns to wake-word filtering; it does not exit the companion.
+- Kokoro speech follows Windows/RDP audio routing and finishes before the microphone reopens.
 
 Implemented local transcription pipeline:
 
@@ -65,7 +67,7 @@ Implemented local transcription pipeline:
 4. Transcribe locally with the official prebuilt `whisper.cpp` CLI and `small.en-q5_1` model.
 5. Detect the wake phrase from the local transcript.
 
-The current Windows OS voice is explicitly provisional. `--no-speech` preserves distinct alert sounds without synthesized speech, `--tts-voice` selects among installed voices, and `--tts-program` can invoke a local neural player. A bundled neural TTS backend remains in the daily-use phase so it can be evaluated and packaged independently of recognition.
+Local Kokoro neural speech is implemented through the official sherpa-onnx Windows x64 runtime. `scripts/setup-kokoro.sh` installs pinned, checksum-verified artifacts without Python; `--tts-engine auto` prefers it when installed. `--kokoro-voice` and `--kokoro-speed` configure it, while Windows `System.Speech` and the generic external-program contract remain available as fallbacks.
 
 ## Phase 3 — Codex progress and checkpoints
 
