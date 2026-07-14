@@ -1,0 +1,372 @@
+use super::InteractionPort;
+use crate::domain::{
+    AlertKind, AttentionKind, AttentionRequest, AttentionResponse, Choice, Question,
+};
+use crate::notification::Notifier;
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::process::{Command, Stdio};
+
+const WINDOWS_RECOGNIZE_ONCE: &str = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.Speech
+$recognizer = [System.Speech.Recognition.SpeechRecognitionEngine]::new()
+$recognizer.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
+$recognizer.SetInputToDefaultAudioDevice()
+$result = $recognizer.Recognize([TimeSpan]::FromSeconds(30))
+if ($null -eq $result) { exit 2 }
+[Console]::Out.WriteLine($result.Text)
+"#;
+
+const WINDOWS_VOICE_DIAGNOSTIC: &str = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.Speech
+$installed = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
+if ($installed.Count -eq 0) { throw 'No Windows speech recognizer is installed.' }
+$recognizer = [System.Speech.Recognition.SpeechRecognitionEngine]::new()
+$recognizer.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
+$recognizer.SetInputToDefaultAudioDevice()
+[Console]::Out.WriteLine('recognizer=' + $installed[0].Description)
+[Console]::Out.WriteLine('microphone=ready')
+$recognizer.Dispose()
+"#;
+
+trait SpeechRecognizer {
+    fn recognize_once(&mut self) -> io::Result<Option<String>>;
+}
+
+struct WindowsSpeechRecognizer;
+
+impl SpeechRecognizer for WindowsSpeechRecognizer {
+    fn recognize_once(&mut self) -> io::Result<Option<String>> {
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                WINDOWS_RECOGNIZE_ONCE,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("could not start Windows speech recognition: {error}"),
+                )
+            })?;
+
+        if output.status.code() == Some(2) {
+            return Ok(None);
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(io::Error::other(format!(
+                "Windows speech recognition failed: {}",
+                stderr.trim()
+            )));
+        }
+
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok((!text.is_empty()).then_some(text))
+    }
+}
+
+pub struct LocalVoicePort {
+    recognizer: Box<dyn SpeechRecognizer>,
+    notifier: Notifier,
+    wake_phrase: String,
+}
+
+pub fn run_wsl_voice_doctor() -> io::Result<()> {
+    if std::env::var_os("WSL_INTEROP").is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "WSL interoperability is not available",
+        ));
+    }
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            WINDOWS_VOICE_DIAGNOSTIC,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "voice diagnostic failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    Notifier::new(true).alert(
+        AlertKind::Ready,
+        "Voice Dev can reach Windows audio and speech services.",
+    )?;
+    println!("audio=played");
+    Ok(())
+}
+
+impl LocalVoicePort {
+    pub fn wsl(wake_phrase: impl Into<String>) -> io::Result<Self> {
+        if std::env::var_os("WSL_INTEROP").is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the current voice adapter requires WSL with Windows interop",
+            ));
+        }
+        Ok(Self {
+            recognizer: Box::new(WindowsSpeechRecognizer),
+            notifier: Notifier::new(true),
+            wake_phrase: wake_phrase.into(),
+        })
+    }
+
+    fn hear(&mut self) -> io::Result<String> {
+        loop {
+            match self.recognizer.recognize_once()? {
+                Some(text) => {
+                    eprintln!("\n[heard] {text}");
+                    return Ok(text);
+                }
+                None => eprintln!("[listening] No speech detected; still listening…"),
+            }
+        }
+    }
+
+    fn hear_wake_instruction(&mut self) -> io::Result<String> {
+        eprintln!(
+            "[listening] Say “{}” followed by an instruction.",
+            self.wake_phrase
+        );
+        loop {
+            let heard = self.hear()?;
+            match extract_wake_instruction(&heard, &self.wake_phrase) {
+                WakeResult::Ignored => {}
+                WakeResult::WakeOnly => {
+                    self.notifier
+                        .alert(AlertKind::Ready, "Listening for your instruction")?;
+                    let instruction = self.hear()?;
+                    if !instruction.trim().is_empty() {
+                        return Ok(instruction);
+                    }
+                }
+                WakeResult::Instruction(instruction) => return Ok(instruction),
+            }
+        }
+    }
+
+    fn hear_exact_choice(&mut self, choices: &[Choice]) -> io::Result<String> {
+        loop {
+            let heard = self.hear()?;
+            let normalized = normalize_phrase(&heard);
+            if let Some(choice) = choices.iter().find(|choice| {
+                normalized == normalize_phrase(&choice.id)
+                    || normalized == normalize_phrase(&choice.label)
+                    || (choice.id == "cancel" && normalized == "stop task")
+            }) {
+                return Ok(choice.id.clone());
+            }
+            self.notifier.alert(
+                AlertKind::Attention,
+                "That was not an available decision. Please say the exact choice.",
+            )?;
+        }
+    }
+
+    fn hear_question_answer(&mut self, question: &Question) -> io::Result<String> {
+        let heard = self.hear()?;
+        let normalized = normalize_phrase(&heard);
+        Ok(question
+            .choices
+            .iter()
+            .find(|choice| normalized == normalize_phrase(&choice.label))
+            .map(|choice| choice.label.clone())
+            .unwrap_or(heard))
+    }
+}
+
+impl InteractionPort for LocalVoicePort {
+    fn read_instruction(&mut self) -> io::Result<Option<String>> {
+        let instruction = self.hear_wake_instruction()?;
+        if matches!(
+            normalize_phrase(&instruction).as_str(),
+            "quit" | "exit" | "stop listening"
+        ) {
+            return Ok(Some("/quit".into()));
+        }
+        Ok(Some(instruction))
+    }
+
+    fn show_delta(&mut self, delta: &str) -> io::Result<()> {
+        print!("{delta}");
+        io::stdout().flush()
+    }
+
+    fn show_status(&mut self, message: &str) -> io::Result<()> {
+        eprintln!("\n[status] {message}");
+        Ok(())
+    }
+
+    fn request_attention(&mut self, request: &AttentionRequest) -> io::Result<AttentionResponse> {
+        let mut answers = BTreeMap::new();
+        for question in &request.questions {
+            self.notifier
+                .alert(AlertKind::Attention, &question.prompt)?;
+            let answer = self.hear_question_answer(question)?;
+            answers.insert(question.id.clone(), vec![answer]);
+        }
+
+        let choice = if request.choices.is_empty() {
+            None
+        } else {
+            // Session-wide approval is intentionally withheld from the voice port. Phase 4 adds
+            // risk classification and authenticated approval before broader grants are possible.
+            let voice_choices = choices_for_voice(&request.choices);
+            let prompt = match request.kind {
+                AttentionKind::CommandApproval | AttentionKind::FileApproval => {
+                    "Say approve once, deny, or stop task."
+                }
+                AttentionKind::Question => "Say one of the available choices.",
+            };
+            self.notifier.alert(AlertKind::Attention, prompt)?;
+            Some(self.hear_exact_choice(&voice_choices)?)
+        };
+
+        Ok(AttentionResponse {
+            request_id: request.id.clone(),
+            choice,
+            answers,
+        })
+    }
+
+    fn alert(&mut self, kind: AlertKind, message: &str) -> io::Result<()> {
+        self.notifier.alert(kind, message)
+    }
+}
+
+enum WakeResult {
+    Ignored,
+    WakeOnly,
+    Instruction(String),
+}
+
+fn extract_wake_instruction(value: &str, wake_phrase: &str) -> WakeResult {
+    let value = value.trim();
+    let normalized_value = normalize_phrase(value);
+    let normalized_wake = normalize_phrase(wake_phrase);
+    if normalized_value == normalized_wake {
+        return WakeResult::WakeOnly;
+    }
+    let Some(remainder) = normalized_value.strip_prefix(&normalized_wake) else {
+        return WakeResult::Ignored;
+    };
+    if !remainder.starts_with(' ') {
+        return WakeResult::Ignored;
+    }
+
+    let wake_word_count = wake_phrase.split_whitespace().count();
+    let instruction = value
+        .split_whitespace()
+        .skip(wake_word_count)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|character: char| !character.is_alphanumeric())
+        .to_owned();
+    if instruction.is_empty() {
+        WakeResult::WakeOnly
+    } else {
+        WakeResult::Instruction(instruction)
+    }
+}
+
+fn normalize_phrase(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || character.is_whitespace() {
+                character.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn choices_for_voice(choices: &[Choice]) -> Vec<Choice> {
+    choices
+        .iter()
+        .filter(|choice| choice.id != "approve-session")
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        choices_for_voice, extract_wake_instruction, normalize_phrase, Choice, WakeResult,
+    };
+
+    #[test]
+    fn extracts_instruction_after_wake_phrase() {
+        let result = extract_wake_instruction("Computer, add validation tests.", "computer");
+        assert!(matches!(
+            result,
+            WakeResult::Instruction(value) if value == "add validation tests"
+        ));
+    }
+
+    #[test]
+    fn ignores_speech_without_wake_phrase() {
+        let result = extract_wake_instruction("please add tests", "computer");
+        assert!(matches!(result, WakeResult::Ignored));
+    }
+
+    #[test]
+    fn recognizes_wake_phrase_by_itself() {
+        let result = extract_wake_instruction("Computer!", "computer");
+        assert!(matches!(result, WakeResult::WakeOnly));
+    }
+
+    #[test]
+    fn normalizes_exact_voice_decisions() {
+        assert_eq!(normalize_phrase("Approve once!"), "approve once");
+        assert_ne!(normalize_phrase("yes"), "approve once");
+    }
+
+    #[test]
+    fn withholds_session_wide_approval_from_voice() {
+        let choices = vec![
+            Choice {
+                id: "approve-once".into(),
+                label: "Approve once".into(),
+                description: None,
+            },
+            Choice {
+                id: "approve-session".into(),
+                label: "Approve for session".into(),
+                description: None,
+            },
+        ];
+
+        let voice_choices = choices_for_voice(&choices);
+        assert_eq!(voice_choices.len(), 1);
+        assert_eq!(voice_choices[0].id, "approve-once");
+    }
+}

@@ -16,10 +16,34 @@ impl Notifier {
         print!("\x07");
         io::stdout().flush()?;
         eprintln!("\n[{}] {message}", label(kind));
+        play_alert(kind);
         if self.speak {
             speak(message);
         }
         Ok(())
+    }
+}
+
+fn play_alert(kind: AlertKind) {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WSL_INTEROP").is_some() {
+        let wave = match kind {
+            AlertKind::Ready => r"C:\Windows\Media\chimes.wav",
+            AlertKind::Working => r"C:\Windows\Media\Windows Background.wav",
+            AlertKind::Completed => r"C:\Windows\Media\notify.wav",
+            AlertKind::Attention => r"C:\Windows\Media\Windows Ding.wav",
+            AlertKind::Error => r"C:\Windows\Media\Windows Error.wav",
+        };
+        let script = format!(
+            "(New-Object Media.SoundPlayer '{}').PlaySync()",
+            wave.replace('`', "``").replace('\'', "''")
+        );
+        let _ = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -34,6 +58,23 @@ fn label(kind: AlertKind) -> &'static str {
 }
 
 fn speak(message: &str) {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WSL_INTEROP").is_some() {
+        const SCRIPT: &str = "Add-Type -AssemblyName System.Speech; $text = [Console]::In.ReadToEnd(); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; $speaker.Speak($text)";
+        if let Ok(mut child) = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut input) = child.stdin.take() {
+                let _ = input.write_all(message.as_bytes());
+            }
+        }
+        return;
+    }
+
     #[cfg(target_os = "macos")]
     let candidate = ("say", vec![message]);
 

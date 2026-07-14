@@ -1,6 +1,6 @@
 [package]
 name = "voice-dev"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A conversational companion for coding harnesses"
 license = "MIT"
@@ -11,4 +11,3 @@ serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
-

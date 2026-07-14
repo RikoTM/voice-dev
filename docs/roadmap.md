@@ -26,7 +26,7 @@ Acceptance criteria:
 
 Branch: `phase/02-local-voice`
 
-Status: in progress
+Status: implemented; field verification in progress
 
 Scope:
 
