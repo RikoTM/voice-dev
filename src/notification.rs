@@ -291,16 +291,16 @@ fn speak_program(message: &str, tts: &TtsProgram) -> io::Result<()> {
 fn speak_system(message: &str, voice: Option<&str>) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if env::var_os("WSL_INTEROP").is_some() {
-        const SCRIPT: &str = "Add-Type -AssemblyName System.Speech; $text = [Console]::In.ReadToEnd(); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; if ($env:VOICE_DEV_TTS_VOICE) { $speaker.SelectVoice($env:VOICE_DEV_TTS_VOICE) }; $speaker.Speak($text)";
+        const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Speech; $voice = [Console]::In.ReadLine(); $text = [Console]::In.ReadToEnd(); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; if ($voice) { $speaker.SelectVoice($voice) }; $speaker.Speak($text)";
         if let Ok(mut child) = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-            .env("VOICE_DEV_TTS_VOICE", voice.unwrap_or_default())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
         {
             if let Some(mut input) = child.stdin.take() {
+                let _ = writeln!(input, "{}", voice.unwrap_or_default());
                 let _ = input.write_all(message.as_bytes());
             }
             let _ = child.wait();
@@ -335,14 +335,17 @@ fn speak_system(message: &str, voice: Option<&str>) -> io::Result<()> {
 }
 
 fn play_windows_wave(wave: &str) -> io::Result<()> {
-    const SCRIPT: &str = "(New-Object Media.SoundPlayer $env:VOICE_DEV_TTS_WAV).PlaySync()";
-    let output = Command::new("powershell.exe")
+    const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; $path = [Console]::In.ReadToEnd(); $player = New-Object Media.SoundPlayer $path; $player.Load(); $player.PlaySync()";
+    let mut child = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .env("VOICE_DEV_TTS_WAV", wave)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()?;
+        .spawn()?;
+    if let Some(mut input) = child.stdin.take() {
+        input.write_all(wave.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "Windows audio playback failed: {}",
