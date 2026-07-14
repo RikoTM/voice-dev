@@ -2,7 +2,7 @@
 
 `voice-dev` is a conversational companion for coding harnesses. The first target is Codex, but its core types intentionally do not mention Codex, microphones, or terminals.
 
-The current milestone adds a hands-free WSL/Windows voice loop to the Codex App Server foundation. Terminal mode remains available for diagnostics and environments without a supported speech engine.
+The current milestone adds a hands-free WSL/Windows voice loop to the Codex App Server foundation. Local `whisper.cpp` transcription is the preferred engine; the original Windows recognizer remains available as a zero-setup fallback. Terminal mode remains available for diagnostics.
 
 ## Run
 
@@ -10,14 +10,21 @@ Prerequisites:
 
 - Rust 1.87 or newer
 - An installed and authenticated `codex` CLI
-- For voice mode in WSL: Windows PowerShell interop and a Windows System.Speech recognizer
+- For voice mode in WSL: Windows PowerShell interop
 - For voice through RDP: remote audio playback and recording enabled in the RDP client
+- For high-quality local transcription setup: a Windows Rust toolchain (the setup script locates `cargo.exe` under `C:\Users`)
 
 ```sh
 cargo run -- --cwd /path/to/project
 ```
 
-For hands-free WSL voice mode:
+Install the local Whisper runtime once. This builds a small Rust/WASAPI capture helper, downloads the official `whisper.cpp` Windows CLI, and verifies the 190 MB `small.en` quantized model:
+
+```sh
+./scripts/setup-wsl-voice.sh
+```
+
+The runtime is installed in Windows local app data rather than committed to the repository. Then run hands-free WSL voice mode:
 
 ```sh
 cargo run -- --voice --cwd /path/to/project
@@ -29,7 +36,7 @@ Before the first run, check Windows/RDP audio and microphone routing:
 cargo run -- --voice-doctor
 ```
 
-The diagnostic should print `recognizer=…`, `microphone=ready`, play a chime, and speak a short sentence.
+The diagnostic prints the microphone state, active recognition engine, and installed TTS voices, then plays a chime and speaks a short sentence.
 
 Say “Computer” followed by an instruction:
 
@@ -39,7 +46,15 @@ Computer, review the authentication module and propose the next improvement.
 
 You can also say “Computer” by itself, wait for the listening prompt, and then dictate the instruction. Ambient speech without the wake phrase is ignored. Say “Computer, stop listening” to exit.
 
-The current WSL adapter uses the installed Windows speech recognizer. It starts recognition only while the companion is waiting for an instruction or explicit feedback; it is not recording while Codex works. Completion, attention, and error sounds plus spoken summaries are routed through Windows so they follow RDP audio redirection.
+The preferred WSL adapter captures the default Windows/RDP microphone with a Rust WASAPI helper, detects the end of the utterance, converts it to 16 kHz mono audio, and transcribes it locally with `whisper.cpp`. Audio is deleted after transcription and is not sent to a cloud speech service. It listens only while waiting for an instruction or explicit feedback—not while Codex works.
+
+If the Whisper runtime is absent, `--voice-engine auto` falls back to the installed Windows recognizer. Use `--voice-engine whisper` to require Whisper or `--voice-engine windows` to force the legacy recognizer.
+
+Completion, attention, and error chimes plus optional spoken summaries are routed through Windows so they follow RDP audio redirection. Windows speech output remains an interim backend. To avoid it while retaining alerts, use `--no-speech`. You can select an installed voice, for example:
+
+```sh
+cargo run -- --voice --tts-voice "Microsoft Zira Desktop"
+```
 
 For RDP, enable both directions before connecting:
 
@@ -54,6 +69,9 @@ Voice approvals accept only the exact phrases “approve once,” “deny,” an
 Other options:
 
 - `--wake-phrase "hey computer"` changes the phrase.
+- `--voice-engine auto|whisper|windows` selects transcription.
+- `--no-speech` keeps alert sounds but disables spoken summaries.
+- `--tts-voice NAME` chooses an installed Windows voice; `--voice-doctor` lists them.
 - `--speak` enables operating-system speech in terminal mode.
 - `--read-only` prevents workspace edits.
 - `/quit` exits terminal mode.
@@ -72,7 +90,7 @@ remote client (later)->|                      |
 - `InteractionPort` supplies user instructions, attention responses, and notifications.
 - `Controller` owns the conversation without knowing whether either side is local or remote.
 - `CodexHarness` is the first provider adapter and communicates over JSON-RPC/JSONL.
-- `LocalVoicePort` currently uses Windows System.Speech from WSL; a portable CPAL/Whisper engine can replace it behind the same boundary.
+- `LocalVoicePort` selects a speech recognizer behind a private backend interface. The WSL Whisper path uses a Windows CPAL/WASAPI capture helper plus the official `whisper.cpp` CLI; System.Speech is the fallback.
 
 See [docs/roadmap.md](docs/roadmap.md) for the voice, Claude, and remote phases.
 

@@ -26,7 +26,7 @@ Acceptance criteria:
 
 Branch: `phase/02-local-voice`
 
-Status: implemented; field verification in progress
+Status: implemented; local Whisper field verification in progress
 
 Scope:
 
@@ -35,7 +35,9 @@ Scope:
 - Listen for a configurable wake phrase such as “computer.”
 - Transcribe a complete instruction, submit it, then stop listening while Codex works.
 - Play distinct completion, attention, and error alerts.
-- Keep the recognizer and speech engine replaceable so CPAL, ONNX, and whisper.cpp can be introduced without controller changes.
+- Capture the Windows/RDP default microphone through a small Rust CPAL/WASAPI helper.
+- Prefer local `whisper.cpp` transcription with a verified quantized English model, while preserving the Windows recognizer as a zero-setup fallback.
+- Keep recognition and speech output replaceable without controller changes.
 
 Acceptance criteria:
 
@@ -45,13 +47,15 @@ Acceptance criteria:
 - The completion alert is audible from WSL through the Windows/RDP audio path.
 - Terminal mode remains available as a diagnostic fallback.
 
-Planned portable voice engine:
+Implemented local transcription pipeline:
 
-1. Capture 16 kHz mono PCM with CPAL.
-2. Use a low-cost VAD to identify utterance boundaries.
-3. Detect the wake phrase locally.
-4. Transcribe conversational audio with whisper.cpp through `whisper-rs`.
-5. Use bundled chimes and replaceable local/OS TTS adapters.
+1. Capture the Windows default input with CPAL/WASAPI.
+2. Use an RMS speech boundary detector with pre-roll and silence timeout.
+3. Downmix and resample to 16 kHz mono PCM.
+4. Transcribe locally with the official prebuilt `whisper.cpp` CLI and `small.en-q5_1` model.
+5. Detect the wake phrase from the local transcript.
+
+The current Windows OS voice is explicitly provisional. `--no-speech` preserves distinct alert sounds without synthesized speech, and `--tts-voice` allows selection among installed voices. A bundled neural TTS backend remains in Phase 6 polish so it can be evaluated and packaged independently of recognition.
 
 ## Phase 3 — Reliable harness parity and Claude
 

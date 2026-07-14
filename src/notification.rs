@@ -4,11 +4,16 @@ use std::process::{Command, Stdio};
 
 pub struct Notifier {
     speak: bool,
+    voice: Option<String>,
 }
 
 impl Notifier {
     pub fn new(speak: bool) -> Self {
-        Self { speak }
+        Self { speak, voice: None }
+    }
+
+    pub fn with_voice(speak: bool, voice: Option<String>) -> Self {
+        Self { speak, voice }
     }
 
     pub fn alert(&self, kind: AlertKind, message: &str) -> io::Result<()> {
@@ -18,7 +23,7 @@ impl Notifier {
         eprintln!("\n[{}] {message}", label(kind));
         play_alert(kind);
         if self.speak {
-            speak(message);
+            speak(message, self.voice.as_deref());
         }
         Ok(())
     }
@@ -57,12 +62,13 @@ fn label(kind: AlertKind) -> &'static str {
     }
 }
 
-fn speak(message: &str) {
+fn speak(message: &str, voice: Option<&str>) {
     #[cfg(target_os = "linux")]
     if std::env::var_os("WSL_INTEROP").is_some() {
-        const SCRIPT: &str = "Add-Type -AssemblyName System.Speech; $text = [Console]::In.ReadToEnd(); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; $speaker.Speak($text)";
+        const SCRIPT: &str = "Add-Type -AssemblyName System.Speech; $text = [Console]::In.ReadToEnd(); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; if ($env:VOICE_DEV_TTS_VOICE) { $speaker.SelectVoice($env:VOICE_DEV_TTS_VOICE) }; $speaker.Speak($text)";
         if let Ok(mut child) = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .env("VOICE_DEV_TTS_VOICE", voice.unwrap_or_default())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -1,6 +1,6 @@
 mod voice;
 
-pub use voice::{run_wsl_voice_doctor, LocalVoicePort};
+pub use voice::{run_wsl_voice_doctor, LocalVoicePort, VoiceEngine};
 
 use crate::domain::{AlertKind, AttentionRequest, AttentionResponse};
 use std::collections::BTreeMap;

@@ -4,8 +4,12 @@ use crate::domain::{
 };
 use crate::notification::Notifier;
 use std::collections::BTreeMap;
+use std::env;
+use std::fs;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const WINDOWS_RECOGNIZE_ONCE: &str = r#"
 $ErrorActionPreference = 'Stop'
@@ -31,10 +35,16 @@ $recognizer.SetInputToDefaultAudioDevice()
 [Console]::Out.WriteLine('recognizer=' + $installed[0].Description)
 [Console]::Out.WriteLine('microphone=ready')
 $recognizer.Dispose()
+$speaker = [System.Speech.Synthesis.SpeechSynthesizer]::new()
+$voices = $speaker.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name }
+[Console]::Out.WriteLine('tts-voices=' + ($voices -join ', '))
+$speaker.Dispose()
 "#;
 
 trait SpeechRecognizer {
     fn recognize_once(&mut self) -> io::Result<Option<String>>;
+
+    fn name(&self) -> &'static str;
 }
 
 struct WindowsSpeechRecognizer;
@@ -75,6 +85,207 @@ impl SpeechRecognizer for WindowsSpeechRecognizer {
         let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         Ok((!text.is_empty()).then_some(text))
     }
+
+    fn name(&self) -> &'static str {
+        "Windows System.Speech"
+    }
+}
+
+struct WhisperCliRecognizer {
+    capture_exe: PathBuf,
+    whisper_exe: PathBuf,
+    model: PathBuf,
+}
+
+impl WhisperCliRecognizer {
+    fn discover() -> Option<Self> {
+        let runtime = voice_runtime_dir()?;
+        let capture_exe = configured_path(
+            "VOICE_DEV_CAPTURE_EXE",
+            runtime.join("voice-dev-capture.exe"),
+        );
+        let whisper_exe = configured_path(
+            "VOICE_DEV_WHISPER_EXE",
+            runtime.join("whisper/whisper-cli.exe"),
+        );
+        let model = configured_path(
+            "VOICE_DEV_WHISPER_MODEL",
+            runtime.join("models/ggml-small.en-q5_1.bin"),
+        );
+        [
+            capture_exe.as_path(),
+            whisper_exe.as_path(),
+            model.as_path(),
+        ]
+        .iter()
+        .all(|path| path.exists())
+        .then_some(Self {
+            capture_exe,
+            whisper_exe,
+            model,
+        })
+    }
+
+    fn missing_runtime_error() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "the local Whisper runtime is not installed; run scripts/setup-wsl-voice.sh",
+        )
+    }
+}
+
+fn voice_runtime_dir() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("VOICE_DEV_RUNTIME") {
+        return Some(PathBuf::from(path));
+    }
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Out.Write($env:LOCALAPPDATA + '\\voice-dev')",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let windows = String::from_utf8_lossy(&output.stdout);
+    let converted = Command::new("wslpath")
+        .args(["-u", windows.trim()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    converted
+        .status
+        .success()
+        .then(|| PathBuf::from(String::from_utf8_lossy(&converted.stdout).trim().to_owned()))
+}
+
+impl SpeechRecognizer for WhisperCliRecognizer {
+    fn recognize_once(&mut self) -> io::Result<Option<String>> {
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let wav = env::temp_dir().join(format!("voice-dev-{}-{id}.wav", std::process::id()));
+        let windows_wav = windows_path(&wav)?;
+        let capture = Command::new(&self.capture_exe)
+            .args(["--output", &windows_wav, "--silence-ms", "900"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("could not start microphone capture: {error}"),
+                )
+            })?;
+        if capture.status.code() == Some(2) {
+            return Ok(None);
+        }
+        if !capture.status.success() {
+            return Err(io::Error::other(format!(
+                "microphone capture failed: {}",
+                String::from_utf8_lossy(&capture.stderr).trim()
+            )));
+        }
+
+        let windows_model = windows_path(&self.model)?;
+        eprintln!("[transcribing] local Whisper is processing the utterance…");
+        let output = Command::new(&self.whisper_exe)
+            .current_dir(self.whisper_exe.parent().unwrap_or_else(|| Path::new(".")))
+            .args([
+                "--model",
+                &windows_model,
+                "--file",
+                &windows_wav,
+                "--language",
+                "en",
+                "--no-timestamps",
+                "--no-prints",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+        let _ = fs::remove_file(&wav);
+        let output = output.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("could not start whisper.cpp: {error}"),
+            )
+        })?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "whisper.cpp failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+
+        let text = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ignored = ["[BLANK_AUDIO]", "(silence)", "[Silence]"];
+        Ok(
+            (!text.is_empty() && !ignored.iter().any(|value| text.eq_ignore_ascii_case(value)))
+                .then_some(text),
+        )
+    }
+
+    fn name(&self) -> &'static str {
+        "local whisper.cpp"
+    }
+}
+
+fn configured_path(variable: &str, fallback: PathBuf) -> PathBuf {
+    env::var_os(variable).map(PathBuf::from).unwrap_or(fallback)
+}
+
+fn windows_path(path: &Path) -> io::Result<String> {
+    let value = path.to_string_lossy();
+    if value.starts_with("\\\\") || value.as_bytes().get(1) == Some(&b':') {
+        return Ok(value.into_owned());
+    }
+    let output = Command::new("wslpath")
+        .args(["-w", value.as_ref()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "could not convert WSL path for Windows: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VoiceEngine {
+    Auto,
+    Whisper,
+    Windows,
+}
+
+impl VoiceEngine {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "whisper" => Ok(Self::Whisper),
+            "windows" | "system" => Ok(Self::Windows),
+            _ => Err(format!(
+                "unknown voice engine {value:?}; expected auto, whisper, or windows"
+            )),
+        }
+    }
 }
 
 pub struct LocalVoicePort {
@@ -112,6 +323,11 @@ pub fn run_wsl_voice_doctor() -> io::Result<()> {
     }
 
     print!("{}", String::from_utf8_lossy(&output.stdout));
+    if WhisperCliRecognizer::discover().is_some() {
+        println!("voice-engine=local whisper.cpp (ready)");
+    } else {
+        println!("voice-engine=Windows System.Speech (fallback)");
+    }
     Notifier::new(true).alert(
         AlertKind::Ready,
         "Voice Dev can reach Windows audio and speech services.",
@@ -121,16 +337,32 @@ pub fn run_wsl_voice_doctor() -> io::Result<()> {
 }
 
 impl LocalVoicePort {
-    pub fn wsl(wake_phrase: impl Into<String>) -> io::Result<Self> {
+    pub fn wsl(
+        wake_phrase: impl Into<String>,
+        engine: VoiceEngine,
+        speak: bool,
+        tts_voice: Option<String>,
+    ) -> io::Result<Self> {
         if std::env::var_os("WSL_INTEROP").is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "the current voice adapter requires WSL with Windows interop",
             ));
         }
+        let recognizer: Box<dyn SpeechRecognizer> = match engine {
+            VoiceEngine::Auto => WhisperCliRecognizer::discover()
+                .map(|recognizer| Box::new(recognizer) as Box<dyn SpeechRecognizer>)
+                .unwrap_or_else(|| Box::new(WindowsSpeechRecognizer)),
+            VoiceEngine::Whisper => Box::new(
+                WhisperCliRecognizer::discover()
+                    .ok_or_else(WhisperCliRecognizer::missing_runtime_error)?,
+            ),
+            VoiceEngine::Windows => Box::new(WindowsSpeechRecognizer),
+        };
+        eprintln!("[voice] recognition engine: {}", recognizer.name());
         Ok(Self {
-            recognizer: Box::new(WindowsSpeechRecognizer),
-            notifier: Notifier::new(true),
+            recognizer,
+            notifier: Notifier::with_voice(speak, tts_voice),
             wake_phrase: wake_phrase.into(),
         })
     }
@@ -368,5 +600,15 @@ mod tests {
         let voice_choices = choices_for_voice(&choices);
         assert_eq!(voice_choices.len(), 1);
         assert_eq!(voice_choices[0].id, "approve-once");
+    }
+
+    #[test]
+    fn parses_supported_voice_engines() {
+        use super::VoiceEngine;
+
+        assert_eq!(VoiceEngine::parse("auto"), Ok(VoiceEngine::Auto));
+        assert_eq!(VoiceEngine::parse("whisper"), Ok(VoiceEngine::Whisper));
+        assert_eq!(VoiceEngine::parse("windows"), Ok(VoiceEngine::Windows));
+        assert!(VoiceEngine::parse("unknown").is_err());
     }
 }

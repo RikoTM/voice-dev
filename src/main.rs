@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use voice_dev::controller::Controller;
 use voice_dev::domain::{SandboxMode, SessionConfig};
 use voice_dev::harness::codex::CodexHarness;
-use voice_dev::interaction::{run_wsl_voice_doctor, LocalVoicePort, TerminalPort};
+use voice_dev::interaction::{run_wsl_voice_doctor, LocalVoicePort, TerminalPort, VoiceEngine};
 
 fn main() -> ExitCode {
     match run() {
@@ -21,6 +21,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut speak = false;
     let mut voice = false;
     let mut wake_phrase = "computer".to_owned();
+    let mut voice_engine = VoiceEngine::Auto;
+    let mut voice_speech = true;
+    let mut tts_voice = None;
     let mut voice_doctor = false;
     let mut sandbox = SandboxMode::WorkspaceWrite;
     let mut args = env::args().skip(1);
@@ -32,6 +35,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--speak" => speak = true,
             "--voice" => voice = true,
+            "--voice-engine" => {
+                voice_engine =
+                    VoiceEngine::parse(&args.next().ok_or("--voice-engine requires a name")?)?;
+            }
+            "--no-speech" => voice_speech = false,
+            "--tts-voice" => {
+                tts_voice = Some(args.next().ok_or("--tts-voice requires a name")?);
+            }
             "--voice-doctor" => voice_doctor = true,
             "--wake-phrase" => {
                 wake_phrase = args.next().ok_or("--wake-phrase requires a phrase")?;
@@ -53,7 +64,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = SessionConfig { cwd, sandbox };
     if voice {
         let harness = CodexHarness::spawn()?;
-        let interaction = LocalVoicePort::wsl(wake_phrase)?;
+        let interaction = LocalVoicePort::wsl(wake_phrase, voice_engine, voice_speech, tts_voice)?;
         Controller::new(harness, interaction).run(config)?;
     } else {
         let harness = CodexHarness::spawn()?;
@@ -65,7 +76,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "voice-dev {}\n\nUSAGE:\n    voice-dev [--cwd PATH] [--voice] [--wake-phrase PHRASE] [--speak] [--read-only]\n    voice-dev --voice-doctor\n\nUse --voice for hands-free WSL/Windows input. In terminal mode, enter /quit to exit.",
+        "voice-dev {}\n\nUSAGE:\n    voice-dev [--cwd PATH] [--voice] [--voice-engine ENGINE] [--wake-phrase PHRASE]\n              [--no-speech] [--tts-voice NAME] [--speak] [--read-only]\n    voice-dev --voice-doctor\n\nVoice engines: auto (default), whisper, windows.\nRun scripts/setup-wsl-voice.sh once to install the higher-quality local Whisper engine.\nIn terminal mode, enter /quit to exit.",
         env!("CARGO_PKG_VERSION")
     );
 }

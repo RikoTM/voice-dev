@@ -1,4 +1,4 @@
+/.voice-dev/
 /target/
-*.log
-.voice-dev/
+/tools/windows-capture/target/
 
