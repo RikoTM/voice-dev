@@ -2,7 +2,7 @@
 
 `voice-dev` is a conversational companion for coding harnesses. The first target is Codex, but its core types intentionally do not mention Codex, microphones, or terminals.
 
-The current milestone adds a hands-free WSL/Windows voice loop to the Codex App Server foundation. Local `whisper.cpp` transcription and local Kokoro neural speech are the preferred engines; the original Windows recognizer and voice remain available as zero-setup fallbacks. Terminal mode remains available for diagnostics.
+The current milestone adds a multimodal WSL/Windows conversation loop to the Codex App Server foundation. Local `whisper.cpp` transcription and local Kokoro neural speech are the preferred engines; the original Windows recognizer and voice remain available as zero-setup fallbacks. Voice and terminal input remain active together, so either can control the same Codex conversation.
 
 ## Run
 
@@ -71,6 +71,16 @@ The microphone remains available while Codex works and while a response is being
 - Speak a follow-up while Codex is working to steer the active turn, for example “also cover the migration path.”
 - Say “stop task,” “cancel task,” “interrupt,” or “stop working” to interrupt the active Codex turn.
 - Start speaking while a response is being narrated to stop playback immediately; the utterance becomes the next instruction when the dialog is active.
+
+The terminal remains available at the same time as the microphone in voice mode:
+
+- Type an instruction at the listening prompt without saying the wake phrase.
+- Type a follow-up while Codex is working to steer the active turn.
+- Enter `/stop` while Codex is working to interrupt the active turn. A late `/stop` is safely ignored if the turn has already completed.
+- Start typing while a response is being narrated to stop playback and submit the new instruction.
+- Answer questions or approvals by voice, or enter a displayed choice number, id, or label in the terminal.
+
+If a typed follow-up reaches the turn boundary just after Codex completes, it is retained as the next prompt instead of being sent to the completed turn. Terminal input takes precedence when terminal and microphone results arrive in the same polling cycle; the overlapping microphone result is discarded to avoid interpreting keyboard noise as speech.
 
 The native capture helper reports speech onset before Whisper finishes transcription, so narration can stop without waiting for the transcript. Headphones or RDP echo cancellation are recommended if speaker output is feeding back into the microphone.
 
@@ -144,7 +154,7 @@ Show Options → Local Resources → Remote audio → Settings
   Remote audio recording: Record from this computer
 ```
 
-Voice approvals accept only the exact phrases “approve once,” “deny,” and “stop task.” Session-wide approval remains terminal-only until the safe-approval phase adds stronger authorization.
+Voice approvals accept only the exact phrases “approve once,” “deny,” and “stop task.” The terminal displays the full operation and every choice returned by Codex, including a session-wide choice when one is offered. Session-wide approval remains unavailable through voice until the safe-approval phase adds stronger authorization.
 
 Other options:
 
@@ -163,7 +173,8 @@ Other options:
 - `--tts-program PATH` and repeated `--tts-arg VALUE` use an external synchronous TTS player.
 - `--speak` enables operating-system speech in terminal mode.
 - `--read-only` prevents workspace edits.
-- `/quit` exits terminal mode.
+- `/quit` exits terminal or voice mode when entered at the listening prompt.
+- `/stop` interrupts an active turn when entered while Codex is working.
 
 ## Architecture
 
@@ -176,7 +187,7 @@ remote client (later)->|                      |
 ```
 
 - `Harness` translates a provider protocol into provider-neutral events.
-- `InteractionPort` supplies user instructions, attention responses, and notifications.
+- `InteractionPort` supplies user instructions, active-turn steering, attention responses, and notifications.
 - `Controller` owns the conversation without knowing whether either side is local or remote.
 - `CodexHarness` is the first provider adapter and communicates over JSON-RPC/JSONL.
 - `LocalVoicePort` selects a speech recognizer behind a private backend interface. The WSL Whisper path uses a Windows CPAL/WASAPI capture helper plus the official `whisper.cpp` CLI; System.Speech is the fallback.

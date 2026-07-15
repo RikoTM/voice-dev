@@ -454,13 +454,19 @@ impl Notifier {
     pub fn speak_async(&self, message: String) -> SpeechPlayback {
         let tts = self.tts.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
+        let worker_completed = Arc::clone(&completed);
         thread::spawn(move || {
             if let Err(error) = speak_cancellable(&message, &tts, &worker_cancelled) {
                 eprintln!("[speech error] {error}");
             }
+            worker_completed.store(true, Ordering::Release);
         });
-        SpeechPlayback { cancelled }
+        SpeechPlayback {
+            cancelled,
+            completed,
+        }
     }
 
     fn emit(&self, kind: AlertKind, message: &str, speak_message: bool) -> io::Result<()> {
@@ -479,17 +485,44 @@ impl Notifier {
 
 pub struct SpeechPlayback {
     cancelled: Arc<AtomicBool>,
+    completed: Arc<AtomicBool>,
 }
 
 impl SpeechPlayback {
-    pub fn cancel(&self) {
+    pub fn cancel(&self) -> bool {
+        if self.completed.load(Ordering::Acquire) {
+            return false;
+        }
         self.cancelled.store(true, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn canceller(&self) -> SpeechCanceller {
+        SpeechCanceller {
+            cancelled: Arc::clone(&self.cancelled),
+            completed: Arc::clone(&self.completed),
+        }
     }
 }
 
 impl Drop for SpeechPlayback {
     fn drop(&mut self) {
-        self.cancel();
+        let _ = self.cancel();
+    }
+}
+
+pub(crate) struct SpeechCanceller {
+    cancelled: Arc<AtomicBool>,
+    completed: Arc<AtomicBool>,
+}
+
+impl SpeechCanceller {
+    pub(crate) fn cancel(&self) -> bool {
+        if self.completed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cancelled.store(true, Ordering::Release);
+        true
     }
 }
 

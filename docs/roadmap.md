@@ -26,7 +26,7 @@ Acceptance criteria:
 
 Branch: `phase/02-local-voice`
 
-Increment branches: `phase/02-dialog-mode`, `phase/02-kokoro-tts`, `phase/02-kokoro-model-profiles`
+Increment branches: `phase/02-dialog-mode`, `phase/02-kokoro-tts`, `phase/02-kokoro-model-profiles`, `phase/02-multimodal-console`
 
 Interaction increment branch: `phase/02-barge-in`
 
@@ -52,6 +52,10 @@ Scope:
 - Prefer local Kokoro neural speech through a pinned, checksum-verified, Python-free sherpa-onnx runtime.
 - Keep the lightweight Kokoro `v1_1` model as the default while allowing the 53-voice `v1_0` profile to be installed and selected alongside it.
 - Validate speaker names and numeric IDs against the selected model so IDs cannot silently change meaning.
+- Keep terminal and microphone input active concurrently in voice mode.
+- Let terminal text start a turn, steer an active turn, interrupt with `/stop`, and answer questions or approvals without disabling voice input.
+- Prefer terminal input when it overlaps a microphone result so keyboard noise cannot become a stale spoken instruction.
+- Preserve input received at a completion boundary as the next turn instead of steering a turn Codex has already completed.
 
 Acceptance criteria:
 
@@ -63,6 +67,8 @@ Acceptance criteria:
 - A dialog can be opened and closed entirely by voice without terminating the Codex session.
 - Closing a dialog returns to wake-word filtering; it does not exit the companion.
 - Kokoro speech follows Windows/RDP audio routing, begins before full synthesis completes, and stops when new speech begins.
+- A user can alternate between terminal and voice input within one session, including while Codex is working.
+- Terminal approval prompts show the operation and all choices; voice retains its narrower safety policy.
 
 Implemented local transcription pipeline:
 
@@ -75,6 +81,8 @@ Implemented local transcription pipeline:
 Local Kokoro neural speech is implemented through the official sherpa-onnx Windows x64 runtime and a persistent Rust/CPAL helper. `scripts/setup-kokoro.sh` installs pinned, checksum-verified artifacts without Python; `--with-v1-0` adds the optional 53-voice model beside the lightweight default. `--tts-engine auto` prefers Kokoro when the selected model is installed. The model is loaded once, audio samples are played incrementally, and new speech cancels generation/playback. `--kokoro-model`, `--kokoro-voice`, and `--kokoro-speed` configure it, while Windows `System.Speech` and the generic external-program contract remain available as fallbacks.
 
 Bell and chime alerts default to silent. `--audible-alerts` enables them independently from spoken alerts and response narration.
+
+Voice mode also runs a background terminal reader. Typed prompts bypass wake-word filtering, typed text during a turn uses Codex steering, and `/stop` requests interruption. The controller drains already-pending harness completion events before polling either input source, preventing buffered terminal input from being applied to a turn that has already ended.
 
 ## Phase 3 — Codex progress and checkpoints
 

@@ -3,13 +3,14 @@ use crate::domain::{
     ActiveTurnInput, AlertKind, AttentionKind, AttentionRequest, AttentionResponse, Choice,
     Question,
 };
-use crate::notification::{Notifier, SpeechPlayback, TtsBackend};
+use crate::notification::{Notifier, SpeechCanceller, SpeechPlayback, TtsBackend};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -288,7 +289,14 @@ impl SpeechRecognizer for WhisperCliRecognizer {
             .filter(|line| !line.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        let ignored = ["[BLANK_AUDIO]", "(silence)", "[Silence]"];
+        let ignored = [
+            "[BLANK_AUDIO]",
+            "(silence)",
+            "[Silence]",
+            "(typing)",
+            "[typing]",
+            "(keyboard typing)",
+        ];
         Ok(
             (!text.is_empty() && !ignored.iter().any(|value| text.eq_ignore_ascii_case(value)))
                 .then_some(text),
@@ -345,13 +353,64 @@ impl VoiceEngine {
 
 pub struct LocalVoicePort {
     recognizer: Arc<Mutex<Box<dyn SpeechRecognizer>>>,
-    active_listener: Option<mpsc::Receiver<io::Result<Option<String>>>>,
-    active_turn_listening: bool,
+    speech_listener: Option<SpeechListener>,
+    speech_onset_canceller: Arc<Mutex<Option<SpeechCanceller>>>,
+    terminal_input: mpsc::Receiver<io::Result<Option<String>>>,
+    terminal_closed: bool,
     narration: Option<SpeechPlayback>,
     notifier: Notifier,
     wake_phrase: String,
     dialog_active: bool,
     speak_responses: bool,
+}
+
+struct SpeechResult {
+    text: Option<String>,
+    narration_interrupted: bool,
+}
+
+struct SpeechListener {
+    receiver: mpsc::Receiver<io::Result<SpeechResult>>,
+    accept_result: Arc<AtomicBool>,
+}
+
+enum InputSource {
+    Voice(String),
+    Terminal(String),
+}
+
+enum TerminalPoll {
+    Pending,
+    Line(String),
+    Closed,
+}
+
+fn spawn_terminal_input() -> mpsc::Receiver<io::Result<Option<String>>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut input = stdin.lock();
+        loop {
+            let mut line = String::new();
+            match input.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = sender.send(Ok(None));
+                    break;
+                }
+                Ok(_) => {
+                    let line = line.trim().to_owned();
+                    if sender.send(Ok(Some(line))).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+    receiver
 }
 
 pub fn run_wsl_voice_doctor(tts: TtsBackend) -> io::Result<()> {
@@ -426,8 +485,10 @@ impl LocalVoicePort {
         eprintln!("[voice] recognition engine: {}", recognizer.name());
         Ok(Self {
             recognizer: Arc::new(Mutex::new(recognizer)),
-            active_listener: None,
-            active_turn_listening: false,
+            speech_listener: None,
+            speech_onset_canceller: Arc::new(Mutex::new(None)),
+            terminal_input: spawn_terminal_input(),
+            terminal_closed: false,
             narration: None,
             notifier: Notifier::with_tts(speak, tts, audible_alerts),
             wake_phrase: wake_phrase.into(),
@@ -436,22 +497,133 @@ impl LocalVoicePort {
         })
     }
 
-    fn start_active_listener(&mut self) {
-        if !self.active_turn_listening || self.active_listener.is_some() {
+    fn start_speech_listener(&mut self) {
+        if self.speech_listener.is_some() {
             return;
         }
         let recognizer = Arc::clone(&self.recognizer);
+        let speech_onset_canceller = Arc::clone(&self.speech_onset_canceller);
+        let accept_result = Arc::new(AtomicBool::new(true));
+        let worker_accept_result = Arc::clone(&accept_result);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
+            let narration_interrupted = Arc::new(AtomicBool::new(false));
+            let speech_flag = Arc::clone(&narration_interrupted);
             let result = recognizer
                 .lock()
                 .map_err(|_| io::Error::other("speech recognizer lock was poisoned"))
                 .and_then(|mut recognizer| {
-                    recognizer.recognize_once(Duration::from_secs(5), &mut || {})
+                    recognizer
+                        .recognize_once(Duration::from_secs(5), &mut || {
+                            if worker_accept_result.load(Ordering::Acquire) {
+                                if let Ok(canceller) = speech_onset_canceller.lock() {
+                                    if canceller.as_ref().is_some_and(SpeechCanceller::cancel) {
+                                        speech_flag.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                        })
+                        .map(|text| SpeechResult {
+                            text,
+                            narration_interrupted: narration_interrupted.load(Ordering::Acquire),
+                        })
                 });
             let _ = sender.send(result);
         });
-        self.active_listener = Some(receiver);
+        self.speech_listener = Some(SpeechListener {
+            receiver,
+            accept_result,
+        });
+    }
+
+    fn discard_current_speech(&mut self) {
+        if let Some(listener) = &mut self.speech_listener {
+            listener.accept_result.store(false, Ordering::Release);
+        }
+    }
+
+    fn poll_terminal(&mut self) -> io::Result<TerminalPoll> {
+        if self.terminal_closed {
+            return Ok(TerminalPoll::Closed);
+        }
+        match self.terminal_input.try_recv() {
+            Ok(Ok(Some(line))) => Ok(TerminalPoll::Line(line)),
+            Ok(Ok(None)) => {
+                self.terminal_closed = true;
+                Ok(TerminalPoll::Closed)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(mpsc::TryRecvError::Empty) => Ok(TerminalPoll::Pending),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.terminal_closed = true;
+                Ok(TerminalPoll::Closed)
+            }
+        }
+    }
+
+    fn poll_speech(&mut self) -> io::Result<Option<String>> {
+        let Some(listener) = self.speech_listener.as_ref() else {
+            self.start_speech_listener();
+            return Ok(None);
+        };
+        let result = match listener.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(io::Error::other("speech listener stopped unexpectedly"))
+            }
+        };
+        let accept_result = listener.accept_result.load(Ordering::Acquire);
+        self.speech_listener = None;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("[voice warning] {error}; terminal input remains available.");
+                return Ok(None);
+            }
+        };
+        if result.narration_interrupted {
+            self.narration = None;
+            if let Ok(mut canceller) = self.speech_onset_canceller.lock() {
+                *canceller = None;
+            }
+            eprintln!("[speech] Response narration interrupted.");
+        }
+        if accept_result {
+            Ok(result.text)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn cancel_narration(&mut self) {
+        if let Some(narration) = self.narration.take() {
+            let interrupted = narration.cancel();
+            if let Ok(mut canceller) = self.speech_onset_canceller.lock() {
+                *canceller = None;
+            }
+            if interrupted {
+                eprintln!("[speech] Response narration interrupted by terminal input.");
+            }
+        }
+    }
+
+    fn wait_for_input(&mut self) -> io::Result<InputSource> {
+        self.start_speech_listener();
+        loop {
+            if let TerminalPoll::Line(line) = self.poll_terminal()? {
+                self.cancel_narration();
+                self.discard_current_speech();
+                eprintln!("\n[typed] {line}");
+                return Ok(InputSource::Terminal(line));
+            }
+            if let Some(text) = self.poll_speech()? {
+                eprintln!("\n[heard] {text}");
+                return Ok(InputSource::Voice(text));
+            }
+            self.start_speech_listener();
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn active_turn_input(&mut self, heard: &str) -> Option<ActiveTurnInput> {
@@ -477,46 +649,32 @@ impl LocalVoicePort {
         }
     }
 
-    fn hear(&mut self) -> io::Result<String> {
-        loop {
-            let mut narration = self.narration.take();
-            let mut narration_interrupted = false;
-            let result = {
-                let mut on_speech = || {
-                    if let Some(playback) = narration.as_ref() {
-                        playback.cancel();
-                        narration_interrupted = true;
-                    }
-                };
-                self.recognizer
-                    .lock()
-                    .map_err(|_| io::Error::other("speech recognizer lock was poisoned"))?
-                    .recognize_once(Duration::from_secs(30), &mut on_speech)
-            };
-            if narration_interrupted {
-                eprintln!("[speech] Response narration interrupted.");
-            } else {
-                self.narration = narration.take();
-            }
-            let result = result?;
-            match result {
-                Some(text) => {
-                    eprintln!("\n[heard] {text}");
-                    return Ok(text);
-                }
-                None => eprintln!("[listening] No speech detected; still listening…"),
-            }
-        }
-    }
-
-    fn hear_dialog_instruction(&mut self) -> io::Result<Option<String>> {
+    fn read_multimodal_instruction(&mut self) -> io::Result<Option<String>> {
         loop {
             if self.dialog_active {
-                eprintln!("[listening] Dialog active; listening for your next instruction.");
+                eprintln!("[input] Dialog active; speak or type your next instruction.");
             } else {
-                eprintln!("[listening] Say “{}” to start a dialog.", self.wake_phrase);
+                eprintln!(
+                    "[input] Say “{}” to start a dialog, or type an instruction.",
+                    self.wake_phrase
+                );
             }
-            let heard = self.hear()?;
+            let heard = match self.wait_for_input()? {
+                InputSource::Terminal(line) => {
+                    if matches!(line.trim(), "/quit" | "/exit") {
+                        return Ok(Some(line));
+                    }
+                    let normalized = normalize_phrase(&line);
+                    if is_interrupt_turn_phrase(&normalized)
+                        || matches!(normalized.as_str(), "stop" | "cancel")
+                    {
+                        self.show_status("There is no active Codex turn to stop.")?;
+                        continue;
+                    }
+                    return Ok(Some(line));
+                }
+                InputSource::Voice(heard) => heard,
+            };
             match dialog_action(&heard, &self.wake_phrase, self.dialog_active) {
                 DialogAction::Ignore => {}
                 DialogAction::Start(instruction) => {
@@ -538,89 +696,94 @@ impl LocalVoicePort {
         }
     }
 
-    fn hear_approval_choice(
+    fn read_approval_choice(
         &mut self,
         request: &AttentionRequest,
-        choices: &[Choice],
+        all_choices: &[Choice],
     ) -> io::Result<String> {
         loop {
-            let heard = self.hear()?;
-            let normalized = normalize_phrase(&heard);
+            let input = self.wait_for_input()?;
+            let (value, choices, spoken) = match input {
+                InputSource::Voice(value) => (value, choices_for_voice(all_choices), true),
+                InputSource::Terminal(value) => (value, all_choices.to_vec(), false),
+            };
+            let normalized = normalize_phrase(&value);
             if is_approval_detail_request(&normalized) {
-                self.notifier
-                    .alert_with_speech(AlertKind::Attention, &approval_description(request))?;
+                if spoken {
+                    self.notifier
+                        .alert_with_speech(AlertKind::Attention, &approval_description(request))?;
+                } else {
+                    eprintln!("\n[attention] {}", approval_description(request));
+                }
                 self.notifier.alert(
                     AlertKind::Attention,
-                    "Say approve once, deny, or stop task.",
+                    "Approve by voice or enter a decision in the terminal.",
                 )?;
                 continue;
             }
-            if let Some(choice) = choices.iter().find(|choice| {
-                normalized == normalize_phrase(&choice.id)
-                    || normalized == normalize_phrase(&choice.label)
-                    || (choice.id == "cancel" && normalized == "stop task")
-            }) {
-                return Ok(choice.id.clone());
+            if let Some(choice) = match_choice(&value, &choices) {
+                return Ok(choice);
             }
             self.notifier.alert(
                 AlertKind::Attention,
-                "That was not an available decision. Please say the exact choice.",
+                "That was not an available decision. Speak a choice or enter its number.",
             )?;
         }
     }
 
-    fn hear_question_answer(&mut self, question: &Question) -> io::Result<String> {
-        let heard = self.hear()?;
-        let normalized = normalize_phrase(&heard);
+    fn read_question_answer(&mut self, question: &Question) -> io::Result<String> {
+        let input = self.wait_for_input()?;
+        let (value, terminal) = match input {
+            InputSource::Voice(value) => (value, false),
+            InputSource::Terminal(value) => (value, true),
+        };
+        if terminal {
+            if let Some(choice) = numeric_choice(&value, &question.choices) {
+                return Ok(choice.label.clone());
+            }
+        }
+        let normalized = normalize_phrase(&value);
         Ok(question
             .choices
             .iter()
             .find(|choice| normalized == normalize_phrase(&choice.label))
             .map(|choice| choice.label.clone())
-            .unwrap_or(heard))
+            .unwrap_or(value))
     }
 }
 
 impl InteractionPort for LocalVoicePort {
     fn read_instruction(&mut self) -> io::Result<Option<String>> {
         Ok(self
-            .hear_dialog_instruction()?
+            .read_multimodal_instruction()?
             .or_else(|| Some("/quit".into())))
     }
 
     fn begin_active_turn(&mut self) -> io::Result<()> {
-        self.active_turn_listening = true;
-        self.start_active_listener();
-        eprintln!("[listening] You can steer Codex or say “stop task” while it works.");
+        self.start_speech_listener();
+        eprintln!(
+            "[input] While Codex works, speak or type an update; say or enter /stop to interrupt."
+        );
         Ok(())
     }
 
     fn poll_active_turn(&mut self) -> io::Result<Option<ActiveTurnInput>> {
-        let Some(receiver) = self.active_listener.as_ref() else {
-            self.start_active_listener();
-            return Ok(None);
-        };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return Ok(None),
-            Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other(
-                "active-turn speech listener stopped unexpectedly",
-            )),
-        };
-        self.active_listener = None;
-        self.start_active_listener();
-        match result? {
-            Some(heard) => {
-                eprintln!("\n[heard while working] {heard}");
-                Ok(self.active_turn_input(&heard))
-            }
-            None => Ok(None),
+        if let TerminalPoll::Line(line) = self.poll_terminal()? {
+            self.discard_current_speech();
+            eprintln!("\n[typed while working] {line}");
+            return Ok(terminal_active_turn_input(&line));
         }
+        if let Some(heard) = self.poll_speech()? {
+            eprintln!("\n[heard while working] {heard}");
+            let input = self.active_turn_input(&heard);
+            self.start_speech_listener();
+            return Ok(input);
+        }
+        self.start_speech_listener();
+        Ok(None)
     }
 
     fn end_active_turn(&mut self) -> io::Result<()> {
-        self.active_turn_listening = false;
-        self.active_listener = None;
         Ok(())
     }
 
@@ -639,9 +802,13 @@ impl InteractionPort for LocalVoicePort {
             self.notifier
                 .alert_without_speech(AlertKind::Completed, summary)?;
             if let Some(narration) = self.narration.take() {
-                narration.cancel();
+                let _ = narration.cancel();
             }
-            self.narration = Some(self.notifier.speak_async(response_for_speech(summary)));
+            let narration = self.notifier.speak_async(response_for_speech(summary));
+            if let Ok(mut canceller) = self.speech_onset_canceller.lock() {
+                *canceller = Some(narration.canceller());
+            }
+            self.narration = Some(narration);
             Ok(())
         } else {
             self.notifier.alert(AlertKind::Completed, "Codex finished.")
@@ -653,25 +820,23 @@ impl InteractionPort for LocalVoicePort {
         for question in &request.questions {
             self.notifier
                 .alert(AlertKind::Attention, &question.prompt)?;
-            let answer = self.hear_question_answer(question)?;
+            show_question_choices(question);
+            let answer = self.read_question_answer(question)?;
             answers.insert(question.id.clone(), vec![answer]);
         }
 
         let choice = if request.choices.is_empty() {
             None
         } else {
-            // Session-wide approval is intentionally withheld from the voice port. The safe
-            // vocal-approval phase adds
-            // risk classification and authenticated approval before broader grants are possible.
-            let voice_choices = choices_for_voice(&request.choices);
             let prompt = match request.kind {
                 AttentionKind::CommandApproval | AttentionKind::FileApproval => {
-                    "Codex needs approval. Say approve once, deny, stop task, or ask what needs approval."
+                    "Codex needs approval. Speak a one-time decision or enter a terminal choice."
                 }
-                AttentionKind::Question => "Say one of the available choices.",
+                AttentionKind::Question => "Speak or enter one of the available choices.",
             };
             self.notifier.alert(AlertKind::Attention, prompt)?;
-            Some(self.hear_approval_choice(request, &voice_choices)?)
+            show_approval_choices(request);
+            Some(self.read_approval_choice(request, &request.choices)?)
         };
 
         Ok(AttentionResponse {
@@ -861,12 +1026,72 @@ fn choices_for_voice(choices: &[Choice]) -> Vec<Choice> {
         .collect()
 }
 
+fn numeric_choice<'a>(value: &str, choices: &'a [Choice]) -> Option<&'a Choice> {
+    value
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|index| choices.get(index.checked_sub(1)?))
+}
+
+fn match_choice(value: &str, choices: &[Choice]) -> Option<String> {
+    if let Some(choice) = numeric_choice(value, choices) {
+        return Some(choice.id.clone());
+    }
+    let normalized = normalize_phrase(value);
+    choices
+        .iter()
+        .find(|choice| {
+            normalized == normalize_phrase(&choice.id)
+                || normalized == normalize_phrase(&choice.label)
+                || (choice.id == "cancel"
+                    && matches!(
+                        normalized.as_str(),
+                        "stop" | "stop task" | "cancel task" | "interrupt"
+                    ))
+        })
+        .map(|choice| choice.id.clone())
+}
+
+fn terminal_active_turn_input(value: &str) -> Option<ActiveTurnInput> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let normalized = normalize_phrase(value);
+    if is_interrupt_turn_phrase(&normalized)
+        || matches!(normalized.as_str(), "stop" | "cancel" | "quit" | "exit")
+    {
+        Some(ActiveTurnInput::Interrupt)
+    } else {
+        Some(ActiveTurnInput::Steer(value.to_owned()))
+    }
+}
+
+fn show_question_choices(question: &Question) {
+    eprintln!("\n[question] {}", question.prompt);
+    for (index, choice) in question.choices.iter().enumerate() {
+        eprintln!("  {}. {}", index + 1, choice.label);
+    }
+}
+
+fn show_approval_choices(request: &AttentionRequest) {
+    eprintln!("\n[attention] {}", request.summary);
+    if let Some(details) = &request.details {
+        eprintln!("{details}");
+    }
+    for (index, choice) in request.choices.iter().enumerate() {
+        eprintln!("  {}. {}", index + 1, choice.label);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         approval_description, choices_for_voice, dialog_action, extract_wake_instruction,
-        is_approval_detail_request, is_interrupt_turn_phrase, normalize_phrase,
-        response_for_speech, AttentionKind, AttentionRequest, Choice, DialogAction, WakeResult,
+        is_approval_detail_request, is_interrupt_turn_phrase, match_choice, normalize_phrase,
+        response_for_speech, terminal_active_turn_input, ActiveTurnInput, AttentionKind,
+        AttentionRequest, Choice, DialogAction, WakeResult,
     };
 
     #[test]
@@ -914,6 +1139,46 @@ mod tests {
         let voice_choices = choices_for_voice(&choices);
         assert_eq!(voice_choices.len(), 1);
         assert_eq!(voice_choices[0].id, "approve-once");
+    }
+
+    #[test]
+    fn terminal_can_select_full_approval_choices_by_number() {
+        let choices = vec![
+            Choice {
+                id: "approve-once".into(),
+                label: "Approve once".into(),
+                description: None,
+            },
+            Choice {
+                id: "approve-session".into(),
+                label: "Approve for session".into(),
+                description: None,
+            },
+            Choice {
+                id: "deny".into(),
+                label: "Deny".into(),
+                description: None,
+            },
+        ];
+
+        assert_eq!(
+            match_choice("2", &choices).as_deref(),
+            Some("approve-session")
+        );
+        assert_eq!(match_choice("deny", &choices).as_deref(), Some("deny"));
+    }
+
+    #[test]
+    fn terminal_input_steers_or_interrupts_an_active_turn() {
+        assert_eq!(
+            terminal_active_turn_input("also test migrations"),
+            Some(ActiveTurnInput::Steer("also test migrations".into()))
+        );
+        assert_eq!(
+            terminal_active_turn_input("/stop"),
+            Some(ActiveTurnInput::Interrupt)
+        );
+        assert_eq!(terminal_active_turn_input("  "), None);
     }
 
     #[test]
