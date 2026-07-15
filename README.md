@@ -27,7 +27,14 @@ cargo install --path . --force
 codex mcp add voice-dev -- voice-dev mcp
 ```
 
-Restart Codex after adding the server. In the normal Codex terminal, start with a typed request such as:
+Codex normally limits an MCP tool call to 60 seconds. Conversational listening intentionally remains inside one tool call across silent microphone windows, so add a longer timeout to the existing server table in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.voice-dev]
+tool_timeout_sec = 3600
+```
+
+Keep the `command` and `args` values created by `codex mcp add` in that same table. The packaged plugin already supplies this timeout. Restart Codex after adding or changing the server. In the normal Codex terminal, start with a typed request such as:
 
 ```text
 Enable voice mode with the v1_0 Kokoro model and the bf_emma voice, then tell me you are ready and listen for my response.
@@ -36,7 +43,7 @@ Enable voice mode with the v1_0 Kokoro model and the bf_emma voice, then tell me
 Codex can then use these MCP tools:
 
 - `enable` and `disable` enter or leave conversational voice mode.
-- `converse` speaks an update while listening for an interrupt or follow-up, then returns the transcript to Codex as the next instruction.
+- `converse` speaks an update while listening for an interrupt or follow-up, stays active across silence by default, then returns the transcript to Codex as the next instruction.
 - `listen` and `speak` provide one-way operations when a full conversational exchange is not appropriate.
 - `configure` changes the recognition engine, TTS engine, Kokoro model/voice/speed, response narration, timeout, and audible-alert setting.
 - `status` reports the current selection without initializing audio.

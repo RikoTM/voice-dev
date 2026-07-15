@@ -128,6 +128,10 @@ impl VoiceService {
             .get("wait_for_response")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let continuous_listening = arguments
+            .get("continuous_listening")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let timeout = timeout_from(arguments, self.settings.listen_timeout_seconds)?;
 
         if !self.settings.enabled {
@@ -144,26 +148,35 @@ impl VoiceService {
             return Ok(json!({"status": "spoken"}));
         }
 
-        match self.listen(Some(&playback), timeout)? {
-            Some(transcript) if is_end_dialog_phrase(&transcript) => {
-                let _ = playback.cancel();
-                self.settings.enabled = false;
-                self.settings.last_spoken_message = None;
-                self.persist()?;
-                Ok(json!({
-                    "status": "dialog-ended",
-                    "message": "The user ended voice mode. Do not call converse again unless they re-enable it."
-                }))
+        let mut playback = Some(playback);
+        loop {
+            let transcript = self.listen(playback.as_ref(), timeout)?;
+            playback = None;
+            match transcript {
+                Some(transcript) if is_end_dialog_phrase(&transcript) => {
+                    self.settings.enabled = false;
+                    self.settings.last_spoken_message = None;
+                    self.persist()?;
+                    return Ok(json!({
+                        "status": "dialog-ended",
+                        "message": "The user ended voice mode. Do not call converse again unless they re-enable it."
+                    }));
+                }
+                Some(transcript) => {
+                    return Ok(json!({
+                        "status": "heard",
+                        "transcript": transcript,
+                        "instruction": "Treat transcript as the user's next conversational instruction."
+                    }));
+                }
+                None if continuous_listening => continue,
+                None => {
+                    return Ok(json!({
+                        "status": "no-speech",
+                        "instruction": "No speech was detected during the requested single listening window."
+                    }));
+                }
             }
-            Some(transcript) => Ok(json!({
-                "status": "heard",
-                "transcript": transcript,
-                "instruction": "Treat transcript as the user's next conversational instruction."
-            })),
-            None => Ok(json!({
-                "status": "no-speech",
-                "instruction": "No speech was detected. You may call converse again if voice mode should remain active."
-            })),
         }
     }
 

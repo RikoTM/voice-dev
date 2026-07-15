@@ -1,6 +1,6 @@
 {
   "name": "voice-dev",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Conversational local voice input and output for Codex",
   "author": {
     "name": "Tyler Ramsey"

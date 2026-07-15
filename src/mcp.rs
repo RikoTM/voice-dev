@@ -130,7 +130,7 @@ fn initialize_result(params: &Value) -> Value {
             "title": "Voice Dev",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "Use enable to enter voice mode. While enabled, call converse with the user-facing response instead of only returning text; treat its transcript as the user's next instruction. Call disable when the user asks to leave voice mode. Use exact approval phrases only; never infer approval from generic agreement."
+        "instructions": "Use enable to enter voice mode. While enabled, call converse with each user-facing response; it keeps listening across silence and returns only after speech by default. Treat its transcript as the user's next instruction. Call disable when asked to leave voice mode. Use exact approval phrases only; never infer approval from generic agreement."
     })
 }
 
@@ -159,7 +159,8 @@ fn tools() -> Vec<Value> {
                 "properties": {
                     "message": {"type": "string", "description": "Concise response to speak aloud."},
                     "wait_for_response": {"type": "boolean", "default": true},
-                    "listen_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120}
+                    "listen_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120, "description": "Length of each microphone capture window."},
+                    "continuous_listening": {"type": "boolean", "default": true, "description": "Keep opening capture windows across silence until speech or an explicit dialog-ending phrase is heard."}
                 },
                 "required": ["message"],
                 "additionalProperties": false
@@ -260,6 +261,16 @@ mod tests {
         assert!(names.contains(&"converse"));
         assert!(names.contains(&"enable"));
         assert!(names.contains(&"disable"));
+        let converse = messages[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "converse")
+            .unwrap();
+        assert_eq!(
+            converse["inputSchema"]["properties"]["continuous_listening"]["default"],
+            true
+        );
     }
 
     #[test]

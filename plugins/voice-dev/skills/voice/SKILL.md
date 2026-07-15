@@ -19,14 +19,14 @@ Do not merely repeat the transcript back. Act on it as normal user input. Keep s
 
 ## Tool selection
 
-- Prefer `converse` for ordinary back-and-forth because it speaks and begins listening together, allowing speech to interrupt playback.
+- Prefer `converse` for ordinary back-and-forth because it speaks and begins listening together, allowing speech to interrupt playback. Its default continuous mode stays inside the tool call across silent capture windows until the user speaks.
 - Use `speak` for an announcement that needs no immediate response.
 - Use `listen` only when Codex has nothing to say first.
 - Use `status` to inspect configuration without initializing audio.
 - Use `configure` to change transcription, speech, voice, timeout, narration, or alert preferences.
 - Call `disable` when the user asks to leave voice mode.
 
-If `converse` reports `dialog-ended`, do not call it again until the user explicitly re-enables voice mode. If it reports `no-speech`, continue working when possible; retry only when an answer is actually needed.
+If `converse` reports `dialog-ended`, do not call it again until the user explicitly re-enables voice mode. A `no-speech` result occurs only when `continuous_listening` was explicitly disabled; do not disable it for an ordinary conversation.
 
 ## Safety
 
