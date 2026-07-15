@@ -1,0 +1,19 @@
+{
+  "name": "voice-dev",
+  "version": "0.4.0",
+  "description": "Conversational local voice input and output for Codex",
+  "author": {
+    "name": "Tyler Ramsey"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Voice Dev",
+    "shortDescription": "Talk with Codex while it works.",
+    "longDescription": "Voice Dev adds opt-in, local conversational speech to Codex through an MCP server, with concise voice approval and completion hooks.",
+    "developerName": "Tyler Ramsey",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Audio"],
+    "defaultPrompt": "Use $voice to enable conversational voice mode for this Codex session."
+  },
+  "mcpServers": "./.mcp.json"
+}

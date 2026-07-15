@@ -26,7 +26,7 @@ Acceptance criteria:
 
 Branch: `phase/02-local-voice`
 
-Increment branches: `phase/02-dialog-mode`, `phase/02-kokoro-tts`, `phase/02-kokoro-model-profiles`, `phase/02-multimodal-console`
+Increment branches: `phase/02-dialog-mode`, `phase/02-kokoro-tts`, `phase/02-kokoro-model-profiles`, `phase/02-multimodal-console`, `phase/02-codex-plugin`
 
 Interaction increment branch: `phase/02-barge-in`
 
@@ -83,6 +83,10 @@ Local Kokoro neural speech is implemented through the official sherpa-onnx Windo
 Bell and chime alerts default to silent. `--audible-alerts` enables them independently from spoken alerts and response narration.
 
 Voice mode also runs a background terminal reader. Typed prompts bypass wake-word filtering, typed text during a turn uses Codex steering, and `/stop` requests interruption. The controller drains already-pending harness completion events before polling either input source, preventing buffered terminal input from being applied to a turn that has already ended.
+
+The `phase/02-codex-plugin` increment adds an additive stdio MCP mode without removing the standalone App Server companion. Its reusable voice service exposes enable, disable, converse, listen, speak, configure, and status tools. The primary `converse` operation speaks a concise Codex update, listens concurrently so the user can interrupt playback, and returns the transcript as the next host instruction. A packaged Codex skill describes that loop, while Codex-specific permission and stop hooks remain isolated under an integration boundary. This preserves a provider-neutral MCP/audio core for a later Claude plugin.
+
+MCP cannot unsolicitedly inject a prompt or interrupt an arbitrary host turn, so the standalone companion remains the most capable local steering path. The plugin uses host-driven tool calls and hooks for the normal Codex interface; a later remote transport can front the same voice-service boundary without publishing Codex App Server itself.
 
 ## Phase 3 — Codex progress and checkpoints
 

@@ -351,6 +351,28 @@ impl VoiceEngine {
     }
 }
 
+pub(crate) fn recognize_once(
+    engine: VoiceEngine,
+    timeout: Duration,
+    on_speech: &mut dyn FnMut(),
+) -> io::Result<Option<String>> {
+    let mut recognizer = create_recognizer(engine)?;
+    recognizer.recognize_once(timeout, on_speech)
+}
+
+fn create_recognizer(engine: VoiceEngine) -> io::Result<Box<dyn SpeechRecognizer>> {
+    Ok(match engine {
+        VoiceEngine::Auto => WhisperCliRecognizer::discover()
+            .map(|recognizer| Box::new(recognizer) as Box<dyn SpeechRecognizer>)
+            .unwrap_or_else(|| Box::new(WindowsSpeechRecognizer)),
+        VoiceEngine::Whisper => Box::new(
+            WhisperCliRecognizer::discover()
+                .ok_or_else(WhisperCliRecognizer::missing_runtime_error)?,
+        ),
+        VoiceEngine::Windows => Box::new(WindowsSpeechRecognizer),
+    })
+}
+
 pub struct LocalVoicePort {
     recognizer: Arc<Mutex<Box<dyn SpeechRecognizer>>>,
     speech_listener: Option<SpeechListener>,
@@ -472,16 +494,7 @@ impl LocalVoicePort {
                 "the current voice adapter requires WSL with Windows interop",
             ));
         }
-        let recognizer: Box<dyn SpeechRecognizer> = match engine {
-            VoiceEngine::Auto => WhisperCliRecognizer::discover()
-                .map(|recognizer| Box::new(recognizer) as Box<dyn SpeechRecognizer>)
-                .unwrap_or_else(|| Box::new(WindowsSpeechRecognizer)),
-            VoiceEngine::Whisper => Box::new(
-                WhisperCliRecognizer::discover()
-                    .ok_or_else(WhisperCliRecognizer::missing_runtime_error)?,
-            ),
-            VoiceEngine::Windows => Box::new(WindowsSpeechRecognizer),
-        };
+        let recognizer = create_recognizer(engine)?;
         eprintln!("[voice] recognition engine: {}", recognizer.name());
         Ok(Self {
             recognizer: Arc::new(Mutex::new(recognizer)),

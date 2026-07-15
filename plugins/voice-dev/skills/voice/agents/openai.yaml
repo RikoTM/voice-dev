@@ -1,0 +1,12 @@
+interface:
+  display_name: "Voice Mode"
+  short_description: "Enable conversational voice control in Codex"
+  default_prompt: "Use $voice to enable conversational voice mode for this Codex session."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "voice-dev"
+      description: "Local speech input and output for Voice Dev"
+      transport: "stdio"
+policy:
+  allow_implicit_invocation: false

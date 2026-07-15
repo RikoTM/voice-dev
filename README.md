@@ -2,7 +2,7 @@
 
 `voice-dev` is a conversational companion for coding harnesses. The first target is Codex, but its core types intentionally do not mention Codex, microphones, or terminals.
 
-The current milestone adds a multimodal WSL/Windows conversation loop to the Codex App Server foundation. Local `whisper.cpp` transcription and local Kokoro neural speech are the preferred engines; the original Windows recognizer and voice remain available as zero-setup fallbacks. Voice and terminal input remain active together, so either can control the same Codex conversation.
+The current milestone provides two ways to use the same local voice stack: the original standalone Codex companion and a provider-neutral MCP server that Codex can call from its normal interface. Local `whisper.cpp` transcription and local Kokoro neural speech are the preferred engines; the original Windows recognizer and voice remain available as zero-setup fallbacks.
 
 ## Run
 
@@ -17,6 +17,35 @@ Prerequisites:
 ```sh
 cargo run -- --cwd /path/to/project
 ```
+
+## Use from Codex through MCP
+
+Build and install the executable, then register its stdio MCP server with Codex:
+
+```sh
+cargo install --path . --force
+codex mcp add voice-dev -- voice-dev mcp
+```
+
+Restart Codex after adding the server. In the normal Codex terminal, start with a typed request such as:
+
+```text
+Enable voice mode with the v1_0 Kokoro model and the bf_emma voice, then tell me you are ready and listen for my response.
+```
+
+Codex can then use these MCP tools:
+
+- `enable` and `disable` enter or leave conversational voice mode.
+- `converse` speaks an update while listening for an interrupt or follow-up, then returns the transcript to Codex as the next instruction.
+- `listen` and `speak` provide one-way operations when a full conversational exchange is not appropriate.
+- `configure` changes the recognition engine, TTS engine, Kokoro model/voice/speed, response narration, timeout, and audible-alert setting.
+- `status` reports the current selection without initializing audio.
+
+Audio remains local and the server still requires WSL/Windows interop. Bell and chime alerts remain off unless `audible_alerts` is enabled. The MCP process does not start Codex or handle its authentication; it is a child tool of the already-authenticated Codex session.
+
+The repository also contains a Codex plugin package at `plugins/voice-dev`. Its `$voice` skill teaches Codex the conversational loop, while opt-in hooks provide concise exact-phrase voice approvals and read an otherwise-unspoken final response. The executable must be on `PATH` before using that package.
+
+MCP is intentionally additive. `cargo run -- --voice` still starts the standalone companion, which currently has tighter control of active Codex turns: it can steer or interrupt a running App Server turn immediately and continuously multiplex keyboard and microphone input. An MCP server cannot inject a new user message or force the host to call a tool; Codex must reach a tool-call boundary. The `converse` call does support barge-in during its own speech playback.
 
 Install the local Whisper runtime once. This builds a small Rust/WASAPI capture helper, downloads the official `whisper.cpp` Windows CLI, and verifies the 190 MB `small.en` quantized model:
 

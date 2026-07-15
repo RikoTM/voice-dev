@@ -20,6 +20,26 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let raw_args = env::args().skip(1).collect::<Vec<_>>();
+    if raw_args.first().is_some_and(|argument| argument == "mcp") {
+        if raw_args.len() != 1 {
+            return Err("voice-dev mcp does not accept additional arguments".into());
+        }
+        voice_dev::mcp::run_stdio()?;
+        return Ok(());
+    }
+    if raw_args
+        .first()
+        .is_some_and(|argument| argument == "codex-hook")
+    {
+        let hook = raw_args.get(1).ok_or("codex-hook requires a hook name")?;
+        if raw_args.len() != 2 {
+            return Err("codex-hook accepts exactly one hook name".into());
+        }
+        voice_dev::integrations::codex::run_hook(hook)?;
+        return Ok(());
+    }
+
     let mut cwd = env::current_dir()?;
     let mut speak = false;
     let mut voice = false;
@@ -38,7 +58,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut start_in_dialog = false;
     let mut voice_doctor = false;
     let mut sandbox = SandboxMode::WorkspaceWrite;
-    let mut args = env::args().skip(1);
+    let mut args = raw_args.into_iter();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -161,7 +181,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "voice-dev {}\n\nUSAGE:\n    voice-dev [--cwd PATH] [--voice] [--voice-engine ENGINE] [--wake-phrase PHRASE]\n              [--start-in-dialog] [--speak-responses|--no-speak-responses] [--no-speech]\n              [--tts-engine ENGINE] [--tts-voice NAME] [--kokoro-model MODEL]\n              [--kokoro-voice NAME|ID] [--kokoro-speed RATE] [--tts-program PATH]\n              [--tts-arg VALUE] [--audible-alerts] [--speak] [--read-only]\n    voice-dev --voice-doctor\n\nVoice engines: auto (default), whisper, windows.\nTTS engines: auto (Kokoro when installed), kokoro, windows.\nKokoro models: v1_1 (default, lightweight) or v1_0 (optional 53-voice model).\nBell and chime alerts are silent unless --audible-alerts is set.\nThe first wake phrase starts a continuous dialog; say WAKE_PHRASE + 'go away' to close it.\nSpoken responses default on in voice mode. An external TTS program reads UTF-8 text from stdin.\nRun scripts/setup-wsl-voice.sh for local Whisper and scripts/setup-kokoro.sh for local neural speech.\nIn terminal mode, enter /quit to exit.",
+        "voice-dev {}\n\nUSAGE:\n    voice-dev [--cwd PATH] [--voice] [--voice-engine ENGINE] [--wake-phrase PHRASE]\n              [--start-in-dialog] [--speak-responses|--no-speak-responses] [--no-speech]\n              [--tts-engine ENGINE] [--tts-voice NAME] [--kokoro-model MODEL]\n              [--kokoro-voice NAME|ID] [--kokoro-speed RATE] [--tts-program PATH]\n              [--tts-arg VALUE] [--audible-alerts] [--speak] [--read-only]\n    voice-dev --voice-doctor\n    voice-dev mcp\n    voice-dev codex-hook permission-request|stop\n\nVoice engines: auto (default), whisper, windows.\nTTS engines: auto (Kokoro when installed), kokoro, windows.\nKokoro models: v1_1 (default, lightweight) or v1_0 (optional 53-voice model).\nBell and chime alerts are silent unless --audible-alerts is set.\nThe first wake phrase starts a continuous dialog; say WAKE_PHRASE + 'go away' to close it.\nSpoken responses default on in voice mode. An external TTS program reads UTF-8 text from stdin.\nRun scripts/setup-wsl-voice.sh for local Whisper and scripts/setup-kokoro.sh for local neural speech.\nThe mcp subcommand exposes provider-neutral voice tools for Codex and future harness plugins.\nIn terminal mode, enter /quit to exit.",
         env!("CARGO_PKG_VERSION")
     );
 }

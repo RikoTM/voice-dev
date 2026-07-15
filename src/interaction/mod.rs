@@ -1,5 +1,6 @@
 mod voice;
 
+pub(crate) use voice::recognize_once;
 pub use voice::{run_wsl_voice_doctor, LocalVoicePort, VoiceEngine};
 
 use crate::domain::{ActiveTurnInput, AlertKind, AttentionRequest, AttentionResponse};

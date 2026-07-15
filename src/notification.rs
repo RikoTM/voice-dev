@@ -503,6 +503,12 @@ impl SpeechPlayback {
             completed: Arc::clone(&self.completed),
         }
     }
+
+    pub fn wait(self) {
+        while !self.completed.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 impl Drop for SpeechPlayback {
