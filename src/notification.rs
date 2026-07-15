@@ -1,4 +1,5 @@
 use crate::domain::AlertKind;
+use crate::platform::is_wsl;
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -534,7 +535,7 @@ impl SpeechCanceller {
 
 fn play_alert(kind: AlertKind) {
     #[cfg(target_os = "linux")]
-    if env::var_os("WSL_INTEROP").is_some() {
+    if is_wsl() {
         let wave = match kind {
             AlertKind::Ready => r"C:\Windows\Media\chimes.wav",
             AlertKind::Working => r"C:\Windows\Media\Windows Background.wav",
@@ -603,7 +604,7 @@ fn speak_program(message: &str, tts: &TtsProgram, cancelled: &AtomicBool) -> io:
 
 fn speak_system(message: &str, voice: Option<&str>, cancelled: &AtomicBool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if env::var_os("WSL_INTEROP").is_some() {
+    if is_wsl() {
         const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Speech; $voice = [Console]::In.ReadLine(); $text = [Console]::In.ReadToEnd(); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; if ($voice) { $speaker.SelectVoice($voice) }; $speaker.Speak($text)";
         if let Ok(mut child) = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])

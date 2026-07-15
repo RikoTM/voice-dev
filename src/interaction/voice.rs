@@ -4,6 +4,7 @@ use crate::domain::{
     Question,
 };
 use crate::notification::{Notifier, SpeechCanceller, SpeechPlayback, TtsBackend};
+use crate::platform::is_wsl;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -436,7 +437,7 @@ fn spawn_terminal_input() -> mpsc::Receiver<io::Result<Option<String>>> {
 }
 
 pub fn run_wsl_voice_doctor(tts: TtsBackend) -> io::Result<()> {
-    if std::env::var_os("WSL_INTEROP").is_none() {
+    if !is_wsl() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "WSL interoperability is not available",
@@ -488,7 +489,7 @@ impl LocalVoicePort {
         start_in_dialog: bool,
         speak_responses: bool,
     ) -> io::Result<Self> {
-        if std::env::var_os("WSL_INTEROP").is_none() {
+        if !is_wsl() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "the current voice adapter requires WSL with Windows interop",

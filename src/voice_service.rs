@@ -3,6 +3,7 @@ use crate::interaction::{recognize_once, VoiceEngine};
 use crate::notification::{
     validate_kokoro_speed, KokoroModel, Notifier, SpeechPlayback, TtsBackend, TtsEngine,
 };
+use crate::platform::is_wsl;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
@@ -226,7 +227,7 @@ impl VoiceService {
         playback: Option<&SpeechPlayback>,
         timeout: Duration,
     ) -> io::Result<Option<String>> {
-        if env::var_os("WSL_INTEROP").is_none() {
+        if !is_wsl() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "the current voice service requires WSL with Windows interop",

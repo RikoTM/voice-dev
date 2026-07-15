@@ -5,4 +5,5 @@ pub mod integrations;
 pub mod interaction;
 pub mod mcp;
 pub mod notification;
+mod platform;
 pub mod voice_service;
