@@ -73,7 +73,14 @@ pub enum HarnessEvent {
     Status(String),
     AttentionRequired(AttentionRequest),
     Completed { summary: String },
+    Interrupted,
     Failed { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveTurnInput {
+    Steer(String),
+    Interrupt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

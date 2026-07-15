@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 enum PendingRequest {
     Command {
@@ -21,14 +24,49 @@ enum PendingRequest {
     },
 }
 
+fn spawn_output_reader(output: ChildStdout) -> Receiver<Result<Value, HarnessError>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut output = BufReader::new(output);
+        loop {
+            let mut line = String::new();
+            match output.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = sender.send(Err(HarnessError(
+                        "Codex App Server closed its output".into(),
+                    )));
+                    break;
+                }
+                Ok(_) => match serde_json::from_str(&line) {
+                    Ok(message) => {
+                        if sender.send(Ok(message)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(HarnessError(error.to_string())));
+                        break;
+                    }
+                },
+                Err(error) => {
+                    let _ = sender.send(Err(HarnessError(error.to_string())));
+                    break;
+                }
+            }
+        }
+    });
+    receiver
+}
+
 pub struct CodexHarness {
     child: Child,
     input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    output: Receiver<Result<Value, HarnessError>>,
     next_id: u64,
     queued: VecDeque<Value>,
     pending: HashMap<String, PendingRequest>,
     last_agent_message: String,
+    active_turn_id: Option<String>,
 }
 
 impl CodexHarness {
@@ -49,15 +87,17 @@ impl CodexHarness {
             .stdout
             .take()
             .ok_or_else(|| HarnessError("Codex App Server stdout was unavailable".into()))?;
+        let output = spawn_output_reader(output);
 
         let mut harness = Self {
             child,
             input,
-            output: BufReader::new(output),
+            output,
             next_id: 1,
             queued: VecDeque::new(),
             pending: HashMap::new(),
             last_agent_message: String::new(),
+            active_turn_id: None,
         };
         harness.initialize()?;
         Ok(harness)
@@ -97,18 +137,9 @@ impl CodexHarness {
     }
 
     fn read_wire_message(&mut self) -> Result<Value, HarnessError> {
-        let mut line = String::new();
-        let bytes = self.output.read_line(&mut line)?;
-        if bytes == 0 {
-            let status = self.child.try_wait()?.map(|s| s.to_string());
-            return Err(HarnessError(format!(
-                "Codex App Server closed its output{}",
-                status
-                    .map(|s| format!(" with status {s}"))
-                    .unwrap_or_default()
-            )));
-        }
-        serde_json::from_str(&line).map_err(Into::into)
+        self.output
+            .recv()
+            .map_err(|_| HarnessError("Codex App Server output reader stopped".into()))?
     }
 
     fn wait_for_response(&mut self, id: u64) -> Result<Value, HarnessError> {
@@ -153,10 +184,14 @@ impl CodexHarness {
                 Ok(None)
             }
             Some("turn/completed") => {
+                self.active_turn_id = None;
                 let status = params["turn"]["status"].as_str().unwrap_or("failed");
                 if status == "completed" {
                     let summary = std::mem::take(&mut self.last_agent_message);
                     Ok(Some(HarnessEvent::Completed { summary }))
+                } else if status == "interrupted" {
+                    self.last_agent_message.clear();
+                    Ok(Some(HarnessEvent::Interrupted))
                 } else {
                     let message = params["turn"]["error"]["message"]
                         .as_str()
@@ -273,18 +308,69 @@ impl Harness for CodexHarness {
                 "input": [{"type": "text", "text": prompt}]
             }),
         )?;
+        let result = self.wait_for_response(id)?;
+        self.active_turn_id = Some(
+            result["turn"]["id"]
+                .as_str()
+                .ok_or_else(|| HarnessError("Codex did not return a turn id".into()))?
+                .to_owned(),
+        );
+        Ok(())
+    }
+
+    fn steer_turn(&mut self, session: &Session, prompt: &str) -> Result<(), HarnessError> {
+        let turn_id = self
+            .active_turn_id
+            .as_deref()
+            .ok_or_else(|| HarnessError("there is no active Codex turn to steer".into()))?;
+        let id = self.request(
+            "turn/steer",
+            json!({
+                "threadId": session.id,
+                "expectedTurnId": turn_id,
+                "input": [{"type": "text", "text": prompt}]
+            }),
+        )?;
         self.wait_for_response(id)?;
         Ok(())
     }
 
-    fn next_event(&mut self) -> Result<HarnessEvent, HarnessError> {
+    fn interrupt_turn(&mut self, session: &Session) -> Result<(), HarnessError> {
+        let turn_id = self
+            .active_turn_id
+            .as_deref()
+            .ok_or_else(|| HarnessError("there is no active Codex turn to interrupt".into()))?;
+        let id = self.request(
+            "turn/interrupt",
+            json!({"threadId": session.id, "turnId": turn_id}),
+        )?;
+        self.wait_for_response(id)?;
+        Ok(())
+    }
+
+    fn next_event_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<HarnessEvent>, HarnessError> {
+        let deadline = Instant::now() + timeout;
         loop {
             let message = match self.queued.pop_front() {
                 Some(message) => message,
-                None => self.read_wire_message()?,
+                None => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    match self.output.recv_timeout(remaining) {
+                        Ok(message) => message?,
+                        Err(RecvTimeoutError::Timeout) => return Ok(None),
+                        Err(RecvTimeoutError::Disconnected) => {
+                            return Err(HarnessError(
+                                "Codex App Server output reader stopped".into(),
+                            ))
+                        }
+                    }
+                }
             };
             if let Some(event) = self.parse_message(message)? {
-                return Ok(event);
+                return Ok(Some(event));
             }
         }
     }

@@ -3,6 +3,7 @@ use cpal::{SampleFormat, StreamConfig};
 use std::collections::VecDeque;
 use std::env;
 use std::error::Error;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -184,6 +185,8 @@ fn capture_utterance(
                 speech_started = true;
                 last_voice = Instant::now();
                 utterance.extend(pre_roll.drain(..));
+                println!("speech_started");
+                io::stdout().flush()?;
             }
             continue;
         }

@@ -1,10 +1,15 @@
 use crate::domain::AlertKind;
+use serde_json::{json, Value};
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 pub struct TtsProgram {
@@ -33,7 +38,7 @@ impl TtsEngine {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum TtsBackend {
     Windows { voice: Option<String> },
     Kokoro(KokoroTts),
@@ -87,9 +92,11 @@ impl TtsBackend {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct KokoroTts {
     executable: PathBuf,
+    streamer_executable: Option<PathBuf>,
+    streamer: Arc<Mutex<Option<KokoroStreamer>>>,
     model_dir: PathBuf,
     sid: i32,
     speed: f32,
@@ -101,6 +108,10 @@ impl KokoroTts {
         let executable = configured_path(
             "VOICE_DEV_KOKORO_EXE",
             runtime.join("kokoro/bin/sherpa-onnx-offline-tts.exe"),
+        );
+        let streamer_executable = configured_path(
+            "VOICE_DEV_KOKORO_STREAMER_EXE",
+            runtime.join("kokoro/bin/voice-dev-tts.exe"),
         );
         let model_dir = configured_path(
             "VOICE_DEV_KOKORO_MODEL_DIR",
@@ -117,6 +128,8 @@ impl KokoroTts {
         ];
         required.iter().all(|path| path.exists()).then_some(Self {
             executable,
+            streamer_executable: streamer_executable.exists().then_some(streamer_executable),
+            streamer: Arc::new(Mutex::new(None)),
             model_dir,
             sid,
             speed,
@@ -130,7 +143,21 @@ impl KokoroTts {
         )
     }
 
-    fn speak(&self, message: &str) -> io::Result<()> {
+    fn speak(&self, message: &str, cancelled: &AtomicBool) -> io::Result<()> {
+        if let Some(executable) = &self.streamer_executable {
+            let mut streamer = self
+                .streamer
+                .lock()
+                .map_err(|_| io::Error::other("Kokoro streamer lock was poisoned"))?;
+            if streamer.is_none() {
+                *streamer = Some(KokoroStreamer::spawn(executable, &self.model_dir)?);
+            }
+            return streamer
+                .as_mut()
+                .expect("streamer was initialized")
+                .speak(message, self.sid, self.speed, cancelled);
+        }
+
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -145,7 +172,7 @@ impl KokoroTts {
         let zh_lexicon = windows_path(&self.model_dir.join("lexicon-zh.txt"))?;
         let inverse_speed = 1.0 / self.speed;
 
-        let output = Command::new(&self.executable)
+        let child = Command::new(&self.executable)
             .current_dir(self.executable.parent().unwrap_or_else(|| Path::new(".")))
             .args([
                 "--debug=0".to_owned(),
@@ -164,27 +191,156 @@ impl KokoroTts {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output()
+            .spawn()
             .map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("could not start local Kokoro TTS: {error}"),
                 )
             })?;
-        if !output.status.success() {
+        let outcome = wait_for_child(child, cancelled)?;
+        let ChildOutcome::Completed { status, stderr } = outcome else {
+            let _ = fs::remove_file(&wav);
+            return Ok(());
+        };
+        if !status.success() {
             let _ = fs::remove_file(&wav);
             return Err(io::Error::other(format!(
                 "local Kokoro TTS failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                String::from_utf8_lossy(&stderr).trim()
             )));
         }
 
-        let playback = play_windows_wave(&windows_wav);
+        let playback = play_windows_wave_cancellable(&windows_wav, cancelled);
         let _ = fs::remove_file(&wav);
         playback
     }
 }
 
+struct KokoroStreamer {
+    child: Child,
+    input: ChildStdin,
+    output: Receiver<io::Result<Value>>,
+}
+
+impl KokoroStreamer {
+    fn spawn(executable: &Path, model_dir: &Path) -> io::Result<Self> {
+        let windows_model_dir = windows_path(model_dir)?;
+        let mut child = Command::new(executable)
+            .current_dir(executable.parent().unwrap_or_else(|| Path::new(".")))
+            .args(["--model-dir", &windows_model_dir])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("could not start persistent Kokoro TTS: {error}"),
+                )
+            })?;
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("Kokoro streamer stdin was unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("Kokoro streamer stdout was unavailable"))?;
+        let output = spawn_json_reader(stdout);
+        let ready = output
+            .recv_timeout(Duration::from_secs(90))
+            .map_err(|error| {
+                io::Error::other(format!("Kokoro streamer did not start: {error}"))
+            })??;
+        if ready["type"].as_str() != Some("ready") {
+            return Err(io::Error::other(format!(
+                "Kokoro streamer returned an unexpected startup message: {ready}"
+            )));
+        }
+        Ok(Self {
+            child,
+            input,
+            output,
+        })
+    }
+
+    fn speak(
+        &mut self,
+        message: &str,
+        sid: i32,
+        speed: f32,
+        cancelled: &AtomicBool,
+    ) -> io::Result<()> {
+        self.send(&json!({
+            "type": "speak",
+            "text": message,
+            "sid": sid,
+            "speed": speed
+        }))?;
+        let mut cancellation_sent = false;
+        loop {
+            if cancelled.load(Ordering::Acquire) && !cancellation_sent {
+                self.send(&json!({"type": "cancel"}))?;
+                cancellation_sent = true;
+            }
+            match self.output.recv_timeout(Duration::from_millis(25)) {
+                Ok(message) => {
+                    let message = message?;
+                    if message["type"].as_str() == Some("done") {
+                        return Ok(());
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("Kokoro streamer stopped unexpectedly"));
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, message: &Value) -> io::Result<()> {
+        serde_json::to_writer(&mut self.input, message)?;
+        self.input.write_all(b"\n")?;
+        self.input.flush()
+    }
+}
+
+impl Drop for KokoroStreamer {
+    fn drop(&mut self) {
+        let _ = self.send(&json!({"type": "quit"}));
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_json_reader(stdout: ChildStdout) -> Receiver<io::Result<Value>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut output = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match output.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if sender
+                        .send(serde_json::from_str(&line).map_err(io::Error::other))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+    receiver
+}
+
+#[derive(Clone)]
 pub struct Notifier {
     speak: bool,
     tts: TtsBackend,
@@ -220,6 +376,18 @@ impl Notifier {
         self.emit(kind, message, true)
     }
 
+    pub fn speak_async(&self, message: String) -> SpeechPlayback {
+        let tts = self.tts.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        thread::spawn(move || {
+            if let Err(error) = speak_cancellable(&message, &tts, &worker_cancelled) {
+                eprintln!("[speech error] {error}");
+            }
+        });
+        SpeechPlayback { cancelled }
+    }
+
     fn emit(&self, kind: AlertKind, message: &str, speak_message: bool) -> io::Result<()> {
         eprintln!("\n[{}] {message}", label(kind));
         if self.audible_alerts {
@@ -231,6 +399,22 @@ impl Notifier {
             speak(message, &self.tts)?;
         }
         Ok(())
+    }
+}
+
+pub struct SpeechPlayback {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SpeechPlayback {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for SpeechPlayback {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -259,14 +443,19 @@ fn label(kind: AlertKind) -> &'static str {
 }
 
 fn speak(message: &str, tts: &TtsBackend) -> io::Result<()> {
+    let cancelled = AtomicBool::new(false);
+    speak_cancellable(message, tts, &cancelled)
+}
+
+fn speak_cancellable(message: &str, tts: &TtsBackend, cancelled: &AtomicBool) -> io::Result<()> {
     match tts {
-        TtsBackend::Program(tts) => speak_program(message, tts),
-        TtsBackend::Kokoro(tts) => tts.speak(message),
-        TtsBackend::Windows { voice } => speak_system(message, voice.as_deref()),
+        TtsBackend::Program(tts) => speak_program(message, tts, cancelled),
+        TtsBackend::Kokoro(tts) => tts.speak(message, cancelled),
+        TtsBackend::Windows { voice } => speak_system(message, voice.as_deref(), cancelled),
     }
 }
 
-fn speak_program(message: &str, tts: &TtsProgram) -> io::Result<()> {
+fn speak_program(message: &str, tts: &TtsProgram, cancelled: &AtomicBool) -> io::Result<()> {
     let mut child = Command::new(&tts.path)
         .args(&tts.args)
         .stdin(Stdio::piped())
@@ -285,18 +474,20 @@ fn speak_program(message: &str, tts: &TtsProgram) -> io::Result<()> {
     if let Some(mut input) = child.stdin.take() {
         input.write_all(message.as_bytes())?;
     }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
+    let ChildOutcome::Completed { status, stderr } = wait_for_child(child, cancelled)? else {
+        return Ok(());
+    };
+    if !status.success() {
         return Err(io::Error::other(format!(
             "TTS program {} failed: {}",
             tts.path.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         )));
     }
     Ok(())
 }
 
-fn speak_system(message: &str, voice: Option<&str>) -> io::Result<()> {
+fn speak_system(message: &str, voice: Option<&str>, cancelled: &AtomicBool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if env::var_os("WSL_INTEROP").is_some() {
         const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Speech; $voice = [Console]::In.ReadLine(); $text = [Console]::In.ReadToEnd(); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; if ($voice) { $speaker.SelectVoice($voice) }; $speaker.Speak($text)";
@@ -311,7 +502,7 @@ fn speak_system(message: &str, voice: Option<&str>) -> io::Result<()> {
                 let _ = writeln!(input, "{}", voice.unwrap_or_default());
                 let _ = input.write_all(message.as_bytes());
             }
-            let _ = child.wait();
+            let _ = wait_for_child(child, cancelled);
         }
         return Ok(());
     }
@@ -343,6 +534,11 @@ fn speak_system(message: &str, voice: Option<&str>) -> io::Result<()> {
 }
 
 fn play_windows_wave(wave: &str) -> io::Result<()> {
+    let cancelled = AtomicBool::new(false);
+    play_windows_wave_cancellable(wave, &cancelled)
+}
+
+fn play_windows_wave_cancellable(wave: &str, cancelled: &AtomicBool) -> io::Result<()> {
     const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; $path = [Console]::In.ReadToEnd(); $player = New-Object Media.SoundPlayer $path; $player.Load(); $player.PlaySync()";
     let mut child = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
@@ -353,19 +549,47 @@ fn play_windows_wave(wave: &str) -> io::Result<()> {
     if let Some(mut input) = child.stdin.take() {
         input.write_all(wave.as_bytes())?;
     }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
+    let ChildOutcome::Completed { status, stderr } = wait_for_child(child, cancelled)? else {
+        return Ok(());
+    };
+    if !status.success() {
         return Err(io::Error::other(format!(
             "Windows audio playback failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         )));
     }
     Ok(())
 }
 
+enum ChildOutcome {
+    Completed { status: ExitStatus, stderr: Vec<u8> },
+    Cancelled,
+}
+
+fn wait_for_child(mut child: Child, cancelled: &AtomicBool) -> io::Result<ChildOutcome> {
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(ChildOutcome::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? {
+            let mut stderr = Vec::new();
+            if let Some(mut stream) = child.stderr.take() {
+                stream.read_to_end(&mut stderr)?;
+            }
+            return Ok(ChildOutcome::Completed { status, stderr });
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn voice_runtime_dir() -> Option<PathBuf> {
     if let Some(path) = env::var_os("VOICE_DEV_RUNTIME") {
         return Some(PathBuf::from(path));
+    }
+    if let Some(path) = installed_wsl_runtime_dir() {
+        return Some(path);
     }
     let output = Command::new("powershell.exe")
         .args([
@@ -392,6 +616,14 @@ fn voice_runtime_dir() -> Option<PathBuf> {
         .status
         .success()
         .then(|| PathBuf::from(String::from_utf8_lossy(&converted.stdout).trim().to_owned()))
+}
+
+fn installed_wsl_runtime_dir() -> Option<PathBuf> {
+    fs::read_dir("/mnt/c/Users")
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("AppData/Local/voice-dev"))
+        .find(|path| path.is_dir())
 }
 
 fn configured_path(variable: &str, fallback: PathBuf) -> PathBuf {

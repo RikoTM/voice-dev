@@ -3,6 +3,7 @@ pub mod codex;
 use crate::domain::{AttentionResponse, HarnessEvent, Session, SessionConfig};
 use std::error::Error;
 use std::fmt;
+use std::time::Duration;
 
 #[derive(Debug)]
 pub struct HarnessError(pub String);
@@ -31,6 +32,11 @@ pub trait Harness {
     fn provider(&self) -> &'static str;
     fn start_session(&mut self, config: &SessionConfig) -> Result<Session, HarnessError>;
     fn start_turn(&mut self, session: &Session, prompt: &str) -> Result<(), HarnessError>;
-    fn next_event(&mut self) -> Result<HarnessEvent, HarnessError>;
+    fn steer_turn(&mut self, session: &Session, prompt: &str) -> Result<(), HarnessError>;
+    fn interrupt_turn(&mut self, session: &Session) -> Result<(), HarnessError>;
+    fn next_event_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<HarnessEvent>, HarnessError>;
     fn respond(&mut self, response: AttentionResponse) -> Result<(), HarnessError>;
 }

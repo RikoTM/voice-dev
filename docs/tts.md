@@ -1,6 +1,6 @@
 # Speech output options
 
-`voice-dev` separates speech policy from the speech engine. Spoken alerts and spoken Codex responses can be enabled independently, while every engine must finish playback before the microphone reopens.
+`voice-dev` separates speech policy from the speech engine. Spoken alerts and spoken Codex responses can be enabled independently. In voice mode, response playback is asynchronous: the microphone reopens immediately and speech onset cancels the narration.
 
 ## Kokoro local neural speech
 
@@ -21,7 +21,9 @@ cargo run -- --voice --kokoro-voice af_sol --kokoro-speed 1.1
 
 The English voice names are `af_maple` (default), `af_sol`, and `bf_vale`. Numeric IDs `0-102` are accepted for the model's full speaker set. Speed accepts `0.5-2.0`, where larger values speak faster.
 
-At runtime, the Rust application invokes sherpa-onnx directly without a shell, writes a temporary WAV, plays it synchronously through Windows, and deletes it before reopening the microphone. Set `VOICE_DEV_KOKORO_EXE` or `VOICE_DEV_KOKORO_MODEL_DIR` only when using a custom installation.
+At runtime, the application keeps a native Windows Rust helper alive so the Kokoro model is loaded once. The helper calls the sherpa-onnx C API, receives generated samples incrementally, resamples them to the RDP/default Windows output device, and starts playback before synthesis of the full response finishes. A cancellation message stops generation and clears queued audio when the microphone detects speech. No shell or PowerShell process participates in this normal Kokoro path.
+
+If the streaming helper is missing from an older installation, `voice-dev` retains the previous sherpa-onnx CLI/WAV path as a compatibility fallback. Re-run `scripts/setup-kokoro.sh` to install the streaming helper. Set `VOICE_DEV_KOKORO_STREAMER_EXE`, `VOICE_DEV_KOKORO_EXE`, or `VOICE_DEV_KOKORO_MODEL_DIR` only for a custom installation.
 
 ## Windows voices
 
@@ -36,7 +38,7 @@ Select one with `--tts-voice`, for example `Microsoft Zira Desktop`. These voice
 
 ## External local engine
 
-`--tts-program PATH` launches a program without a shell, sends UTF-8 text through standard input, and waits for it to exit. Repeat `--tts-arg VALUE` for fixed arguments. The program is responsible for generating and playing audio synchronously. A non-zero exit is reported as an interaction error.
+`--tts-program PATH` launches a program without a shell and sends UTF-8 text through standard input. Repeat `--tts-arg VALUE` for fixed arguments. The process is terminated when narration is interrupted. A non-zero exit is reported as an interaction error.
 
 [Piper](https://github.com/rhasspy/piper) is another efficient local option, although the original repository is archived and development moved to a GPL successor. Individual Piper voice-model licenses must be checked separately.
 

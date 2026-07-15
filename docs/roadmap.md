@@ -30,21 +30,22 @@ Increment branches: `phase/02-dialog-mode`, `phase/02-kokoro-tts`
 
 Interaction increment branch: `phase/02-barge-in`
 
-Status: implemented and field-tested
+Status: implemented and verified
 
 Scope:
 
 - Add `LocalVoicePort` behind the existing `InteractionPort` boundary.
 - Support the current WSL/Windows environment first, including Windows microphone and audio routing.
 - Listen for a configurable wake phrase such as “computer.”
-- Transcribe a complete instruction, submit it, then stop listening while Codex works.
+- Transcribe a complete instruction, submit it, and keep a cancellable listener available while Codex works.
 - Play distinct completion, attention, and error alerts.
 - Capture the Windows/RDP default microphone through a small Rust CPAL/WASAPI helper.
 - Prefer local `whisper.cpp` transcription with a verified quantized English model, while preserving the Windows recognizer as a zero-setup fallback.
 - Keep recognition and speech output replaceable without controller changes.
 - Treat the first wake phrase as the start of a continuous dialog so follow-up turns do not need the wake phrase.
 - Require the wake phrase for dialog controls such as start, go away, stop listening, and quit.
-- Finish speech output before reopening the microphone to prevent self-transcription.
+- Stream Kokoro samples through a persistent native helper and reopen the microphone immediately for response barge-in.
+- Steer an active Codex turn with ordinary dialog speech and interrupt it with an explicit stop phrase.
 - Announce approval requests concisely and disclose the command/reason only when asked.
 - Allow Codex response narration to be enabled independently from other spoken alerts.
 - Support an external TTS program over a simple UTF-8 standard-input contract.
@@ -54,12 +55,12 @@ Acceptance criteria:
 
 - A user can wake the companion and submit an instruction without pressing a button.
 - Ambient speech without the wake phrase is ignored.
-- The microphone is not consuming conversational input while the harness is working.
+- While the harness is working, dialog speech can steer the active turn and an explicit stop phrase interrupts it.
 - The completion alert is audible from WSL through the Windows/RDP audio path.
 - Terminal mode remains available as a diagnostic fallback.
 - A dialog can be opened and closed entirely by voice without terminating the Codex session.
 - Closing a dialog returns to wake-word filtering; it does not exit the companion.
-- Kokoro speech follows Windows/RDP audio routing and finishes before the microphone reopens.
+- Kokoro speech follows Windows/RDP audio routing, begins before full synthesis completes, and stops when new speech begins.
 
 Implemented local transcription pipeline:
 
@@ -69,7 +70,7 @@ Implemented local transcription pipeline:
 4. Transcribe locally with the official prebuilt `whisper.cpp` CLI and `small.en-q5_1` model.
 5. Detect the wake phrase from the local transcript.
 
-Local Kokoro neural speech is implemented through the official sherpa-onnx Windows x64 runtime. `scripts/setup-kokoro.sh` installs pinned, checksum-verified artifacts without Python; `--tts-engine auto` prefers it when installed. `--kokoro-voice` and `--kokoro-speed` configure it, while Windows `System.Speech` and the generic external-program contract remain available as fallbacks.
+Local Kokoro neural speech is implemented through the official sherpa-onnx Windows x64 runtime and a persistent Rust/CPAL helper. `scripts/setup-kokoro.sh` installs pinned, checksum-verified artifacts without Python; `--tts-engine auto` prefers it when installed. The model is loaded once, audio samples are played incrementally, and new speech cancels generation/playback. `--kokoro-voice` and `--kokoro-speed` configure it, while Windows `System.Speech` and the generic external-program contract remain available as fallbacks.
 
 Bell and chime alerts default to silent. `--audible-alerts` enables them independently from spoken alerts and response narration.
 

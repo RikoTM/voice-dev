@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TTS_MANIFEST="$ROOT/tools/windows-tts/Cargo.toml"
+WINDOWS_TARGET="$ROOT/.voice-dev/windows-tts-target"
+WINDOWS_CARGO="${VOICE_DEV_WINDOWS_CARGO:-}"
+
 SHERPA_VERSION="v1.13.4"
 SHERPA_ARCHIVE="sherpa-onnx-v1.13.4-win-x64-shared-MT-Release.tar.bz2"
 SHERPA_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/$SHERPA_VERSION/$SHERPA_ARCHIVE"
@@ -28,7 +33,7 @@ MODEL_DOWNLOAD="$DOWNLOADS/$MODEL_ARCHIVE"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-mkdir -p "$KOKORO/bin" "$DOWNLOADS"
+mkdir -p "$KOKORO/bin" "$KOKORO/lib" "$DOWNLOADS" "$WINDOWS_TARGET"
 
 download() {
   local url="$1"
@@ -51,15 +56,42 @@ verify() {
   }
 }
 
-if [[ ! -x "$KOKORO/bin/sherpa-onnx-offline-tts.exe" ]]; then
+if [[ ! -x "$KOKORO/bin/sherpa-onnx-offline-tts.exe" || ! -f "$KOKORO/lib/sherpa-onnx-c-api.lib" ]]; then
   download "$SHERPA_URL" "$SHERPA_DOWNLOAD" "sherpa-onnx $SHERPA_VERSION (24 MB)"
   verify "$SHERPA_SHA256" "$SHERPA_DOWNLOAD"
   echo "Installing the sherpa-onnx Windows TTS runtime..."
   tar -xjf "$SHERPA_DOWNLOAD" -C "$WORK"
   cp -a "$WORK/$SHERPA_DIRECTORY/bin/." "$KOKORO/bin/"
+  cp -a "$WORK/$SHERPA_DIRECTORY/lib/." "$KOKORO/lib/"
+  cp "$KOKORO/lib/sherpa-onnx-c-api.dll" "$KOKORO/bin/"
   chmod +x "$KOKORO/bin/"*.exe
   rm -f "$SHERPA_DOWNLOAD"
 fi
+
+if [[ -z "$WINDOWS_CARGO" ]]; then
+  for candidate in /mnt/c/Users/*/.cargo/bin/cargo.exe; do
+    if [[ -x "$candidate" ]]; then
+      WINDOWS_CARGO="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "$WINDOWS_CARGO" || ! -x "$WINDOWS_CARGO" ]]; then
+  echo "A Windows Rust toolchain is required to build the streaming TTS helper." >&2
+  echo "Set VOICE_DEV_WINDOWS_CARGO to the WSL path of cargo.exe." >&2
+  exit 1
+fi
+
+echo "Building the persistent Windows Kokoro streaming helper..."
+TTS_MANIFEST_WIN="$(wslpath -w "$TTS_MANIFEST")"
+WINDOWS_TARGET_WIN="$(wslpath -w "$WINDOWS_TARGET")"
+WSLENV="${WSLENV:+$WSLENV:}SHERPA_ONNX_LIB_DIR/p" \
+  SHERPA_ONNX_LIB_DIR="$KOKORO/lib" \
+  "$WINDOWS_CARGO" build --release \
+  --manifest-path "$TTS_MANIFEST_WIN" \
+  --target-dir "$WINDOWS_TARGET_WIN"
+cp "$WINDOWS_TARGET/release/voice-dev-tts.exe" "$KOKORO/bin/voice-dev-tts.exe"
+chmod +x "$KOKORO/bin/voice-dev-tts.exe"
 
 if [[ ! -f "$KOKORO/$MODEL_DIRECTORY/$MODEL_FILE" ]]; then
   download "$MODEL_URL" "$MODEL_DOWNLOAD" "the quantized Kokoro model (147 MB)"
@@ -71,6 +103,8 @@ fi
 
 required=(
   "$KOKORO/bin/sherpa-onnx-offline-tts.exe"
+  "$KOKORO/bin/voice-dev-tts.exe"
+  "$KOKORO/bin/sherpa-onnx-c-api.dll"
   "$KOKORO/$MODEL_DIRECTORY/$MODEL_FILE"
   "$KOKORO/$MODEL_DIRECTORY/voices.bin"
   "$KOKORO/$MODEL_DIRECTORY/tokens.txt"
@@ -86,7 +120,7 @@ for path in "${required[@]}"; do
 done
 
 echo
-echo "Local Kokoro speech is ready. It will now be selected automatically."
+echo "Local streaming Kokoro speech is ready. It will now be selected automatically."
 echo "Test it with:"
 echo "  cargo run -- --voice-doctor"
 echo "Or require it explicitly with:"

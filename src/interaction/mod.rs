@@ -2,13 +2,22 @@ mod voice;
 
 pub use voice::{run_wsl_voice_doctor, LocalVoicePort, VoiceEngine};
 
-use crate::domain::{AlertKind, AttentionRequest, AttentionResponse};
+use crate::domain::{ActiveTurnInput, AlertKind, AttentionRequest, AttentionResponse};
 use crate::notification::TtsBackend;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 pub trait InteractionPort {
     fn read_instruction(&mut self) -> io::Result<Option<String>>;
+    fn begin_active_turn(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn poll_active_turn(&mut self) -> io::Result<Option<ActiveTurnInput>> {
+        Ok(None)
+    }
+    fn end_active_turn(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn show_delta(&mut self, delta: &str) -> io::Result<()>;
     fn show_status(&mut self, message: &str) -> io::Result<()>;
     fn show_completion(&mut self, summary: &str) -> io::Result<()>;

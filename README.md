@@ -12,7 +12,7 @@ Prerequisites:
 - An installed and authenticated `codex` CLI
 - For voice mode in WSL: Windows PowerShell interop
 - For voice through RDP: remote audio playback and recording enabled in the RDP client
-- For high-quality local transcription setup: a Windows Rust toolchain (the setup script locates `cargo.exe` under `C:\Users`)
+- For native local transcription and streaming Kokoro playback: a Windows Rust toolchain (the setup scripts locate `cargo.exe` under `C:\Users`)
 
 ```sh
 cargo run -- --cwd /path/to/project
@@ -24,7 +24,7 @@ Install the local Whisper runtime once. This builds a small Rust/WASAPI capture 
 ./scripts/setup-wsl-voice.sh
 ```
 
-Install local Kokoro speech once. This downloads verified official sherpa-onnx Windows binaries and the 147 MB quantized Kokoro model. It does not install or use Python:
+Install local Kokoro speech once. This downloads verified official sherpa-onnx Windows binaries and the 147 MB quantized Kokoro model, then builds a persistent Rust playback helper. It does not install or use Python:
 
 ```sh
 ./scripts/setup-kokoro.sh
@@ -58,7 +58,13 @@ Add tests for the two failure cases you found.
 Now implement the smaller fix.
 ```
 
-The microphone still closes while Codex is working and reopens after completion or when Codex requests input. Spoken notifications finish before listening resumes, preventing the synthesizer from becoming the next instruction.
+The microphone remains available while Codex works and while a response is being spoken:
+
+- Speak a follow-up while Codex is working to steer the active turn, for example “also cover the migration path.”
+- Say “stop task,” “cancel task,” “interrupt,” or “stop working” to interrupt the active Codex turn.
+- Start speaking while a response is being narrated to stop playback immediately; the utterance becomes the next instruction when the dialog is active.
+
+The native capture helper reports speech onset before Whisper finishes transcription, so narration can stop without waiting for the transcript. Headphones or RDP echo cancellation are recommended if speaker output is feeding back into the microphone.
 
 Dialog controls deliberately require the wake phrase:
 
@@ -80,7 +86,7 @@ cargo run -- --voice --no-speak-responses
 cargo run -- --voice --no-speech --speak-responses
 ```
 
-The preferred WSL adapter captures the default Windows/RDP microphone with a Rust WASAPI helper, detects the end of the utterance, converts it to 16 kHz mono audio, and transcribes it locally with `whisper.cpp`. Audio is deleted after transcription and is not sent to a cloud speech service. It listens only while waiting for an instruction or explicit feedback—not while Codex works.
+The preferred WSL adapter captures the default Windows/RDP microphone with a Rust WASAPI helper, detects speech onset and the end of the utterance, converts it to 16 kHz mono audio, and transcribes it locally with `whisper.cpp`. Audio is deleted after transcription and is not sent to a cloud speech service. During an active turn, ordinary speech steers Codex and explicit stop phrases interrupt it.
 
 If the Whisper runtime is absent, `--voice-engine auto` falls back to the installed Windows recognizer. Use `--voice-engine whisper` to require Whisper or `--voice-engine windows` to force the legacy recognizer.
 
@@ -152,6 +158,7 @@ remote client (later)->|                      |
 - `Controller` owns the conversation without knowing whether either side is local or remote.
 - `CodexHarness` is the first provider adapter and communicates over JSON-RPC/JSONL.
 - `LocalVoicePort` selects a speech recognizer behind a private backend interface. The WSL Whisper path uses a Windows CPAL/WASAPI capture helper plus the official `whisper.cpp` CLI; System.Speech is the fallback.
+- Installed native runtimes are discovered directly under Windows local app data. PowerShell remains only for setup, diagnostics, alert WAVs, and the legacy Windows speech fallbacks; the normal Whisper + Kokoro path uses the Rust Windows helpers directly.
 
 See [docs/roadmap.md](docs/roadmap.md) for the voice, Claude, and remote phases.
 

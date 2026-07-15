@@ -1,14 +1,18 @@
 use super::InteractionPort;
 use crate::domain::{
-    AlertKind, AttentionKind, AttentionRequest, AttentionResponse, Choice, Question,
+    ActiveTurnInput, AlertKind, AttentionKind, AttentionRequest, AttentionResponse, Choice,
+    Question,
 };
-use crate::notification::{Notifier, TtsBackend, TtsEngine};
+use crate::notification::{Notifier, SpeechPlayback, TtsBackend, TtsEngine};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const WINDOWS_RECOGNIZE_ONCE: &str = r#"
@@ -18,7 +22,7 @@ Add-Type -AssemblyName System.Speech
 $recognizer = [System.Speech.Recognition.SpeechRecognitionEngine]::new()
 $recognizer.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
 $recognizer.SetInputToDefaultAudioDevice()
-$result = $recognizer.Recognize([TimeSpan]::FromSeconds(30))
+$result = $recognizer.Recognize([TimeSpan]::FromMilliseconds([int]$args[0]))
 if ($null -eq $result) { exit 2 }
 [Console]::Out.WriteLine($result.Text)
 "#;
@@ -41,8 +45,12 @@ $voices = $speaker.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name }
 $speaker.Dispose()
 "#;
 
-trait SpeechRecognizer {
-    fn recognize_once(&mut self) -> io::Result<Option<String>>;
+trait SpeechRecognizer: Send {
+    fn recognize_once(
+        &mut self,
+        timeout: Duration,
+        on_speech: &mut dyn FnMut(),
+    ) -> io::Result<Option<String>>;
 
     fn name(&self) -> &'static str;
 }
@@ -50,7 +58,12 @@ trait SpeechRecognizer {
 struct WindowsSpeechRecognizer;
 
 impl SpeechRecognizer for WindowsSpeechRecognizer {
-    fn recognize_once(&mut self) -> io::Result<Option<String>> {
+    fn recognize_once(
+        &mut self,
+        timeout: Duration,
+        on_speech: &mut dyn FnMut(),
+    ) -> io::Result<Option<String>> {
+        let timeout_ms = timeout.as_millis().to_string();
         let output = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
@@ -59,6 +72,7 @@ impl SpeechRecognizer for WindowsSpeechRecognizer {
                 "Bypass",
                 "-Command",
                 WINDOWS_RECOGNIZE_ONCE,
+                &timeout_ms,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -83,6 +97,9 @@ impl SpeechRecognizer for WindowsSpeechRecognizer {
         }
 
         let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !text.is_empty() {
+            on_speech();
+        }
         Ok((!text.is_empty()).then_some(text))
     }
 
@@ -138,6 +155,9 @@ fn voice_runtime_dir() -> Option<PathBuf> {
     if let Some(path) = env::var_os("VOICE_DEV_RUNTIME") {
         return Some(PathBuf::from(path));
     }
+    if let Some(path) = installed_wsl_runtime_dir() {
+        return Some(path);
+    }
     let output = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -165,33 +185,68 @@ fn voice_runtime_dir() -> Option<PathBuf> {
         .then(|| PathBuf::from(String::from_utf8_lossy(&converted.stdout).trim().to_owned()))
 }
 
+fn installed_wsl_runtime_dir() -> Option<PathBuf> {
+    fs::read_dir("/mnt/c/Users")
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("AppData/Local/voice-dev"))
+        .find(|path| path.is_dir())
+}
+
 impl SpeechRecognizer for WhisperCliRecognizer {
-    fn recognize_once(&mut self) -> io::Result<Option<String>> {
+    fn recognize_once(
+        &mut self,
+        timeout: Duration,
+        on_speech: &mut dyn FnMut(),
+    ) -> io::Result<Option<String>> {
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let wav = env::temp_dir().join(format!("voice-dev-{}-{id}.wav", std::process::id()));
         let windows_wav = windows_path(&wav)?;
-        let capture = Command::new(&self.capture_exe)
-            .args(["--output", &windows_wav, "--silence-ms", "900"])
+        let timeout_ms = timeout.as_millis().to_string();
+        let mut capture = Command::new(&self.capture_exe)
+            .args([
+                "--output",
+                &windows_wav,
+                "--silence-ms",
+                "900",
+                "--timeout-ms",
+                &timeout_ms,
+            ])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .spawn()
             .map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("could not start microphone capture: {error}"),
                 )
             })?;
-        if capture.status.code() == Some(2) {
+        if let Some(stdout) = capture.stdout.take() {
+            let mut stdout = BufReader::new(stdout);
+            let mut line = String::new();
+            while stdout.read_line(&mut line)? != 0 {
+                if line.trim() == "speech_started" {
+                    on_speech();
+                }
+                line.clear();
+            }
+        }
+        let status = capture.wait()?;
+        let mut capture_error = String::new();
+        if let Some(mut stderr) = capture.stderr.take() {
+            stderr.read_to_string(&mut capture_error)?;
+        }
+        if status.code() == Some(2) {
             return Ok(None);
         }
-        if !capture.status.success() {
+        if !status.success() {
             return Err(io::Error::other(format!(
                 "microphone capture failed: {}",
-                String::from_utf8_lossy(&capture.stderr).trim()
+                capture_error.trim()
             )));
         }
 
@@ -289,7 +344,10 @@ impl VoiceEngine {
 }
 
 pub struct LocalVoicePort {
-    recognizer: Box<dyn SpeechRecognizer>,
+    recognizer: Arc<Mutex<Box<dyn SpeechRecognizer>>>,
+    active_listener: Option<mpsc::Receiver<io::Result<Option<String>>>>,
+    active_turn_listening: bool,
+    narration: Option<SpeechPlayback>,
     notifier: Notifier,
     wake_phrase: String,
     dialog_active: bool,
@@ -368,7 +426,10 @@ impl LocalVoicePort {
         };
         eprintln!("[voice] recognition engine: {}", recognizer.name());
         Ok(Self {
-            recognizer,
+            recognizer: Arc::new(Mutex::new(recognizer)),
+            active_listener: None,
+            active_turn_listening: false,
+            narration: None,
             notifier: Notifier::with_tts(speak, tts, audible_alerts),
             wake_phrase: wake_phrase.into(),
             dialog_active: start_in_dialog,
@@ -376,9 +437,70 @@ impl LocalVoicePort {
         })
     }
 
+    fn start_active_listener(&mut self) {
+        if !self.active_turn_listening || self.active_listener.is_some() {
+            return;
+        }
+        let recognizer = Arc::clone(&self.recognizer);
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = recognizer
+                .lock()
+                .map_err(|_| io::Error::other("speech recognizer lock was poisoned"))
+                .and_then(|mut recognizer| {
+                    recognizer.recognize_once(Duration::from_secs(5), &mut || {})
+                });
+            let _ = sender.send(result);
+        });
+        self.active_listener = Some(receiver);
+    }
+
+    fn active_turn_input(&mut self, heard: &str) -> Option<ActiveTurnInput> {
+        let action = dialog_action(heard, &self.wake_phrase, self.dialog_active);
+        match action {
+            DialogAction::Ignore => None,
+            DialogAction::Start(instruction) => {
+                self.dialog_active = true;
+                instruction.map(ActiveTurnInput::Steer)
+            }
+            DialogAction::Instruction(instruction) => {
+                if is_interrupt_turn_phrase(&normalize_phrase(&instruction)) {
+                    Some(ActiveTurnInput::Interrupt)
+                } else {
+                    Some(ActiveTurnInput::Steer(instruction))
+                }
+            }
+            DialogAction::End => {
+                self.dialog_active = false;
+                None
+            }
+            DialogAction::Quit => Some(ActiveTurnInput::Interrupt),
+        }
+    }
+
     fn hear(&mut self) -> io::Result<String> {
         loop {
-            match self.recognizer.recognize_once()? {
+            let mut narration = self.narration.take();
+            let mut narration_interrupted = false;
+            let result = {
+                let mut on_speech = || {
+                    if let Some(playback) = narration.as_ref() {
+                        playback.cancel();
+                        narration_interrupted = true;
+                    }
+                };
+                self.recognizer
+                    .lock()
+                    .map_err(|_| io::Error::other("speech recognizer lock was poisoned"))?
+                    .recognize_once(Duration::from_secs(30), &mut on_speech)
+            };
+            if narration_interrupted {
+                eprintln!("[speech] Response narration interrupted.");
+            } else {
+                self.narration = narration.take();
+            }
+            let result = result?;
+            match result {
                 Some(text) => {
                     eprintln!("\n[heard] {text}");
                     return Ok(text);
@@ -467,6 +589,42 @@ impl InteractionPort for LocalVoicePort {
             .or_else(|| Some("/quit".into())))
     }
 
+    fn begin_active_turn(&mut self) -> io::Result<()> {
+        self.active_turn_listening = true;
+        self.start_active_listener();
+        eprintln!("[listening] You can steer Codex or say “stop task” while it works.");
+        Ok(())
+    }
+
+    fn poll_active_turn(&mut self) -> io::Result<Option<ActiveTurnInput>> {
+        let Some(receiver) = self.active_listener.as_ref() else {
+            self.start_active_listener();
+            return Ok(None);
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other(
+                "active-turn speech listener stopped unexpectedly",
+            )),
+        };
+        self.active_listener = None;
+        self.start_active_listener();
+        match result? {
+            Some(heard) => {
+                eprintln!("\n[heard while working] {heard}");
+                Ok(self.active_turn_input(&heard))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn end_active_turn(&mut self) -> io::Result<()> {
+        self.active_turn_listening = false;
+        self.active_listener = None;
+        Ok(())
+    }
+
     fn show_delta(&mut self, delta: &str) -> io::Result<()> {
         print!("{delta}");
         io::stdout().flush()
@@ -480,7 +638,12 @@ impl InteractionPort for LocalVoicePort {
     fn show_completion(&mut self, summary: &str) -> io::Result<()> {
         if self.speak_responses {
             self.notifier
-                .alert_with_speech(AlertKind::Completed, &response_for_speech(summary))
+                .alert_without_speech(AlertKind::Completed, summary)?;
+            if let Some(narration) = self.narration.take() {
+                narration.cancel();
+            }
+            self.narration = Some(self.notifier.speak_async(response_for_speech(summary)));
+            Ok(())
         } else {
             self.notifier.alert(AlertKind::Completed, "Codex finished.")
         }
@@ -596,6 +759,19 @@ fn is_quit_phrase(value: &str) -> bool {
     )
 }
 
+fn is_interrupt_turn_phrase(value: &str) -> bool {
+    matches!(
+        value,
+        "stop task"
+            | "stop the task"
+            | "cancel task"
+            | "cancel the task"
+            | "interrupt"
+            | "interrupt task"
+            | "stop working"
+    )
+}
+
 fn is_approval_detail_request(value: &str) -> bool {
     matches!(
         value,
@@ -690,8 +866,8 @@ fn choices_for_voice(choices: &[Choice]) -> Vec<Choice> {
 mod tests {
     use super::{
         approval_description, choices_for_voice, dialog_action, extract_wake_instruction,
-        is_approval_detail_request, normalize_phrase, response_for_speech, AttentionKind,
-        AttentionRequest, Choice, DialogAction, WakeResult,
+        is_approval_detail_request, is_interrupt_turn_phrase, normalize_phrase,
+        response_for_speech, AttentionKind, AttentionRequest, Choice, DialogAction, WakeResult,
     };
 
     #[test]
@@ -765,6 +941,14 @@ mod tests {
             dialog_action("now add the missing tests", "computer", true),
             DialogAction::Instruction("now add the missing tests".into())
         );
+    }
+
+    #[test]
+    fn active_turn_interrupt_requires_an_explicit_phrase() {
+        assert!(is_interrupt_turn_phrase("stop task"));
+        assert!(is_interrupt_turn_phrase("interrupt"));
+        assert!(!is_interrupt_turn_phrase("stop listening"));
+        assert!(!is_interrupt_turn_phrase("actually use sqlite"));
     }
 
     #[test]
