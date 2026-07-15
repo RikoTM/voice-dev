@@ -30,6 +30,14 @@ Install local Kokoro speech once. This downloads verified official sherpa-onnx W
 ./scripts/setup-kokoro.sh
 ```
 
+The lightweight `v1_1` model remains the default. Install the optional 53-voice `v1_0` model alongside it when you want voices such as `bf_emma` and `bf_isabella`:
+
+```sh
+./scripts/setup-kokoro.sh --with-v1-0
+```
+
+The optional archive is about 349 MB and occupies roughly 700 MB after extraction. Existing `v1_1` voices remain installed and selectable.
+
 Both runtimes are installed in Windows local app data rather than committed to the repository. Once Kokoro is present, `--tts-engine auto` selects it instead of Windows `System.Speech`. Then run hands-free WSL voice mode:
 
 ```sh
@@ -92,11 +100,24 @@ If the Whisper runtime is absent, `--voice-engine auto` falls back to the instal
 
 Bell and chime alerts are silent by default. Use `--audible-alerts` to enable the terminal bell and Windows/RDP alert sounds. Spoken summaries are controlled separately; use `--no-speech` to disable them.
 
-Kokoro offers three English voices in the installed model. `af_maple` is the default; `af_sol` and British female `bf_vale` are also available. Numeric speaker IDs `0-102` can select every voice in the multilingual model:
+The default Kokoro `v1_1` model offers three English voices: `af_maple` (default), `af_sol`, and British female `bf_vale`. Numeric speaker IDs `0-102` can select its other speakers:
 
 ```sh
 cargo run -- --voice --tts-engine kokoro --kokoro-voice af_sol
 cargo run -- --voice --kokoro-voice bf_vale --kokoro-speed 1.1
+```
+
+The optional `v1_0` profile provides 53 voices and defaults to `af_heart`. Select a model and voice together:
+
+```sh
+cargo run -- --voice --kokoro-model v1_0 --kokoro-voice bf_emma
+cargo run -- --voice --kokoro-model v1_0 --kokoro-voice bf_isabella
+```
+
+Voice names and numeric IDs are validated against the selected model. In particular, IDs `21` and `22` mean Emma and Isabella only under `v1_0`; the application will not silently reinterpret their names under `v1_1`. You can sample a voice without starting Codex:
+
+```sh
+cargo run -- --voice-doctor --kokoro-model v1_0 --kokoro-voice bf_emma
 ```
 
 Use `--tts-engine windows` to force the zero-install Windows voice. Select an installed Windows voice, for example:
@@ -135,7 +156,8 @@ Other options:
 - `--no-speech` disables spoken summaries and response narration.
 - `--audible-alerts` enables terminal bell and Windows/RDP chime sounds; they default off.
 - `--tts-engine auto|kokoro|windows` selects speech synthesis; auto prefers installed Kokoro.
-- `--kokoro-voice af_maple|af_sol|bf_vale|ID` selects a Kokoro speaker.
+- `--kokoro-model v1_1|v1_0` selects the lightweight default or optional 53-voice model.
+- `--kokoro-voice NAME|ID` selects a speaker validated against the selected model.
 - `--kokoro-speed 0.5..2.0` changes Kokoro's speaking rate.
 - `--tts-voice NAME` chooses an installed Windows voice; `--voice-doctor` lists them.
 - `--tts-program PATH` and repeated `--tts-arg VALUE` use an external synchronous TTS player.

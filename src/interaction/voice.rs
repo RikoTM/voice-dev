@@ -3,7 +3,7 @@ use crate::domain::{
     ActiveTurnInput, AlertKind, AttentionKind, AttentionRequest, AttentionResponse, Choice,
     Question,
 };
-use crate::notification::{Notifier, SpeechPlayback, TtsBackend, TtsEngine};
+use crate::notification::{Notifier, SpeechPlayback, TtsBackend};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -354,7 +354,7 @@ pub struct LocalVoicePort {
     speak_responses: bool,
 }
 
-pub fn run_wsl_voice_doctor() -> io::Result<()> {
+pub fn run_wsl_voice_doctor(tts: TtsBackend) -> io::Result<()> {
     if std::env::var_os("WSL_INTEROP").is_none() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -388,7 +388,6 @@ pub fn run_wsl_voice_doctor() -> io::Result<()> {
     } else {
         println!("voice-engine=Windows System.Speech (fallback)");
     }
-    let tts = TtsBackend::select(TtsEngine::Auto, None, "af_maple", 1.0, None)?;
     println!("tts-engine={}", tts.description());
     Notifier::with_tts(true, tts, true).alert(
         AlertKind::Ready,

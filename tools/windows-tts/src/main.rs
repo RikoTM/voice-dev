@@ -6,6 +6,7 @@ use std::env;
 use std::error::Error;
 use std::ffi::{c_char, c_void, CString};
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -282,10 +283,16 @@ struct ModelStrings {
 
 impl ModelStrings {
     fn new(directory: &str) -> Result<Self, Box<dyn Error>> {
-        let path = |name: &str| format!(r"{directory}\{name}");
+        let directory = Path::new(directory);
+        let path = |name: &str| directory.join(name).to_string_lossy().into_owned();
+        let model = ["model.int8.onnx", "model.onnx"]
+            .into_iter()
+            .map(|name| directory.join(name))
+            .find(|candidate| candidate.is_file())
+            .ok_or("model directory has neither model.int8.onnx nor model.onnx")?;
         Ok(Self {
             provider: CString::new("cpu")?,
-            model: CString::new(path("model.int8.onnx"))?,
+            model: CString::new(model.to_string_lossy().as_bytes())?,
             voices: CString::new(path("voices.bin"))?,
             tokens: CString::new(path("tokens.txt"))?,
             data_dir: CString::new(path("espeak-ng-data"))?,

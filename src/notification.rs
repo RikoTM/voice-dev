@@ -38,6 +38,60 @@ impl TtsEngine {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KokoroModel {
+    #[default]
+    V1_1,
+    V1_0,
+}
+
+impl KokoroModel {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "v1_1" | "v1.1" | "1.1" => Ok(Self::V1_1),
+            "v1_0" | "v1.0" | "1.0" => Ok(Self::V1_0),
+            _ => Err(format!(
+                "unknown Kokoro model {value:?}; expected v1_1 or v1_0"
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::V1_1 => "v1_1",
+            Self::V1_0 => "v1_0",
+        }
+    }
+
+    fn directory(self) -> &'static str {
+        match self {
+            Self::V1_1 => "kokoro-int8-multi-lang-v1_1",
+            Self::V1_0 => "kokoro-multi-lang-v1_0",
+        }
+    }
+
+    fn model_file(self) -> &'static str {
+        match self {
+            Self::V1_1 => "model.int8.onnx",
+            Self::V1_0 => "model.onnx",
+        }
+    }
+
+    fn default_voice(self) -> &'static str {
+        match self {
+            Self::V1_1 => "af_maple",
+            Self::V1_0 => "af_heart",
+        }
+    }
+
+    fn max_speaker_id(self) -> i32 {
+        match self {
+            Self::V1_1 => 102,
+            Self::V1_0 => 52,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum TtsBackend {
     Windows { voice: Option<String> },
@@ -49,7 +103,8 @@ impl TtsBackend {
     pub fn select(
         engine: TtsEngine,
         windows_voice: Option<String>,
-        kokoro_voice: &str,
+        kokoro_model: KokoroModel,
+        kokoro_voice: Option<&str>,
         kokoro_speed: f32,
         program: Option<TtsProgram>,
     ) -> io::Result<Self> {
@@ -62,18 +117,24 @@ impl TtsBackend {
                 voice: windows_voice,
             }),
             TtsEngine::Auto => {
-                let sid = kokoro_speaker_id(kokoro_voice)?;
-                Ok(KokoroTts::discover(sid, kokoro_speed)
+                let sid = kokoro_speaker_id(
+                    kokoro_model,
+                    kokoro_voice.unwrap_or_else(|| kokoro_model.default_voice()),
+                )?;
+                Ok(KokoroTts::discover(kokoro_model, sid, kokoro_speed)
                     .map(Self::Kokoro)
                     .unwrap_or(Self::Windows {
                         voice: windows_voice,
                     }))
             }
             TtsEngine::Kokoro => {
-                let sid = kokoro_speaker_id(kokoro_voice)?;
-                KokoroTts::discover(sid, kokoro_speed)
+                let sid = kokoro_speaker_id(
+                    kokoro_model,
+                    kokoro_voice.unwrap_or_else(|| kokoro_model.default_voice()),
+                )?;
+                KokoroTts::discover(kokoro_model, sid, kokoro_speed)
                     .map(Self::Kokoro)
-                    .ok_or_else(KokoroTts::missing_runtime_error)
+                    .ok_or_else(|| KokoroTts::missing_runtime_error(kokoro_model))
             }
         }
     }
@@ -83,8 +144,9 @@ impl TtsBackend {
             Self::Windows { voice: Some(voice) } => format!("Windows System.Speech ({voice})"),
             Self::Windows { voice: None } => "Windows System.Speech".to_owned(),
             Self::Kokoro(tts) => format!(
-                "local Kokoro (voice {}, speed {})",
-                kokoro_speaker_name(tts.sid),
+                "local Kokoro {} (voice {}, speed {})",
+                tts.model.name(),
+                kokoro_speaker_name(tts.model, tts.sid),
                 tts.speed
             ),
             Self::Program(program) => format!("external program {}", program.path.display()),
@@ -98,12 +160,14 @@ pub struct KokoroTts {
     streamer_executable: Option<PathBuf>,
     streamer: Arc<Mutex<Option<KokoroStreamer>>>,
     model_dir: PathBuf,
+    model_file: PathBuf,
+    model: KokoroModel,
     sid: i32,
     speed: f32,
 }
 
 impl KokoroTts {
-    fn discover(sid: i32, speed: f32) -> Option<Self> {
+    fn discover(model: KokoroModel, sid: i32, speed: f32) -> Option<Self> {
         let runtime = voice_runtime_dir()?;
         let executable = configured_path(
             "VOICE_DEV_KOKORO_EXE",
@@ -115,11 +179,12 @@ impl KokoroTts {
         );
         let model_dir = configured_path(
             "VOICE_DEV_KOKORO_MODEL_DIR",
-            runtime.join("kokoro/kokoro-int8-multi-lang-v1_1"),
+            runtime.join("kokoro").join(model.directory()),
         );
+        let model_file = model_dir.join(model.model_file());
         let required = [
             executable.as_path(),
-            &model_dir.join("model.int8.onnx"),
+            model_file.as_path(),
             &model_dir.join("voices.bin"),
             &model_dir.join("tokens.txt"),
             &model_dir.join("espeak-ng-data"),
@@ -131,15 +196,25 @@ impl KokoroTts {
             streamer_executable: streamer_executable.exists().then_some(streamer_executable),
             streamer: Arc::new(Mutex::new(None)),
             model_dir,
+            model_file,
+            model,
             sid,
             speed,
         })
     }
 
-    fn missing_runtime_error() -> io::Error {
+    fn missing_runtime_error(model: KokoroModel) -> io::Error {
+        let setup = if model == KokoroModel::V1_0 {
+            "scripts/setup-kokoro.sh --with-v1-0"
+        } else {
+            "scripts/setup-kokoro.sh"
+        };
         io::Error::new(
             io::ErrorKind::NotFound,
-            "the local Kokoro runtime is not installed; run scripts/setup-kokoro.sh",
+            format!(
+                "the local Kokoro {} model is not installed; run {setup}",
+                model.name()
+            ),
         )
     }
 
@@ -164,7 +239,7 @@ impl KokoroTts {
             .as_nanos();
         let wav = env::temp_dir().join(format!("voice-dev-tts-{}-{id}.wav", std::process::id()));
         let windows_wav = windows_path(&wav)?;
-        let model = windows_path(&self.model_dir.join("model.int8.onnx"))?;
+        let model = windows_path(&self.model_file)?;
         let voices = windows_path(&self.model_dir.join("voices.bin"))?;
         let tokens = windows_path(&self.model_dir.join("tokens.txt"))?;
         let data_dir = windows_path(&self.model_dir.join("espeak-ng-data"))?;
@@ -649,36 +724,124 @@ fn windows_path(path: &Path) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn kokoro_speaker_id(value: &str) -> io::Result<i32> {
+const KOKORO_V1_0_SPEAKERS: [&str; 53] = [
+    "af_alloy",
+    "af_aoede",
+    "af_bella",
+    "af_heart",
+    "af_jessica",
+    "af_kore",
+    "af_nicole",
+    "af_nova",
+    "af_river",
+    "af_sarah",
+    "af_sky",
+    "am_adam",
+    "am_echo",
+    "am_eric",
+    "am_fenrir",
+    "am_liam",
+    "am_michael",
+    "am_onyx",
+    "am_puck",
+    "am_santa",
+    "bf_alice",
+    "bf_emma",
+    "bf_isabella",
+    "bf_lily",
+    "bm_daniel",
+    "bm_fable",
+    "bm_george",
+    "bm_lewis",
+    "ef_dora",
+    "em_alex",
+    "ff_siwis",
+    "hf_alpha",
+    "hf_beta",
+    "hm_omega",
+    "hm_psi",
+    "if_sara",
+    "im_nicola",
+    "jf_alpha",
+    "jf_gongitsune",
+    "jf_nezumi",
+    "jf_tebukuro",
+    "jm_kumo",
+    "pf_dora",
+    "pm_alex",
+    "pm_santa",
+    "zf_xiaobei",
+    "zf_xiaoni",
+    "zf_xiaoxiao",
+    "zf_xiaoyi",
+    "zm_yunjian",
+    "zm_yunxi",
+    "zm_yunxia",
+    "zm_yunyang",
+];
+
+fn kokoro_speaker_id(model: KokoroModel, value: &str) -> io::Result<i32> {
     let normalized = value.trim().to_ascii_lowercase();
-    let sid = match normalized.as_str() {
-        "af_maple" | "maple" => 0,
-        "af_sol" | "sol" => 1,
-        "bf_vale" | "vale" => 2,
-        _ => normalized.parse::<i32>().map_err(|_| {
+    let named = match model {
+        KokoroModel::V1_1 => match normalized.as_str() {
+            "af_maple" | "maple" => Some(0),
+            "af_sol" | "sol" => Some(1),
+            "bf_vale" | "vale" => Some(2),
+            _ => None,
+        },
+        KokoroModel::V1_0 => KOKORO_V1_0_SPEAKERS
+            .iter()
+            .position(|name| *name == normalized)
+            .or(match normalized.as_str() {
+                "emma" => Some(21),
+                "isabella" => Some(22),
+                _ => None,
+            })
+            .map(|sid| sid as i32),
+    };
+    let sid = match named {
+        Some(sid) => sid,
+        None => normalized.parse::<i32>().map_err(|_| {
+            let expected = match model {
+                KokoroModel::V1_1 => "af_maple, af_sol, bf_vale, or speaker ID 0-102",
+                KokoroModel::V1_0 => {
+                    "a v1_0 speaker name such as bf_emma or bf_isabella, or speaker ID 0-52"
+                }
+            };
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "unknown Kokoro voice {value:?}; expected af_maple, af_sol, bf_vale, or speaker ID 0-102"
+                    "unknown Kokoro {} voice {value:?}; expected {expected}",
+                    model.name()
                 ),
             )
         })?,
     };
-    if !(0..=102).contains(&sid) {
+    if !(0..=model.max_speaker_id()).contains(&sid) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Kokoro speaker ID must be between 0 and 102",
+            format!(
+                "Kokoro {} speaker ID must be between 0 and {}",
+                model.name(),
+                model.max_speaker_id()
+            ),
         ));
     }
     Ok(sid)
 }
 
-fn kokoro_speaker_name(sid: i32) -> String {
-    match sid {
-        0 => "af_maple".to_owned(),
-        1 => "af_sol".to_owned(),
-        2 => "bf_vale".to_owned(),
-        _ => sid.to_string(),
+fn kokoro_speaker_name(model: KokoroModel, sid: i32) -> String {
+    match model {
+        KokoroModel::V1_1 => match sid {
+            0 => "af_maple".to_owned(),
+            1 => "af_sol".to_owned(),
+            2 => "bf_vale".to_owned(),
+            _ => sid.to_string(),
+        },
+        KokoroModel::V1_0 => KOKORO_V1_0_SPEAKERS
+            .get(sid as usize)
+            .map(|name| (*name).to_owned())
+            .unwrap_or_else(|| sid.to_string()),
     }
 }
 
@@ -693,7 +856,8 @@ pub fn validate_kokoro_speed(speed: f32) -> Result<f32, String> {
 #[cfg(all(test, target_family = "unix"))]
 mod tests {
     use super::{
-        kokoro_speaker_id, speak, validate_kokoro_speed, TtsBackend, TtsEngine, TtsProgram,
+        kokoro_speaker_id, kokoro_speaker_name, speak, validate_kokoro_speed, KokoroModel,
+        TtsBackend, TtsEngine, TtsProgram,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -720,11 +884,20 @@ mod tests {
 
     #[test]
     fn kokoro_accepts_named_and_numeric_speakers() {
-        assert_eq!(kokoro_speaker_id("af_maple").unwrap(), 0);
-        assert_eq!(kokoro_speaker_id("Sol").unwrap(), 1);
-        assert_eq!(kokoro_speaker_id("102").unwrap(), 102);
-        assert!(kokoro_speaker_id("103").is_err());
-        assert!(kokoro_speaker_id("unknown").is_err());
+        assert_eq!(kokoro_speaker_id(KokoroModel::V1_1, "af_maple").unwrap(), 0);
+        assert_eq!(kokoro_speaker_id(KokoroModel::V1_1, "Sol").unwrap(), 1);
+        assert_eq!(kokoro_speaker_id(KokoroModel::V1_1, "102").unwrap(), 102);
+        assert!(kokoro_speaker_id(KokoroModel::V1_1, "103").is_err());
+        assert!(kokoro_speaker_id(KokoroModel::V1_1, "bf_emma").is_err());
+
+        assert_eq!(kokoro_speaker_id(KokoroModel::V1_0, "bf_emma").unwrap(), 21);
+        assert_eq!(
+            kokoro_speaker_id(KokoroModel::V1_0, "Isabella").unwrap(),
+            22
+        );
+        assert_eq!(kokoro_speaker_name(KokoroModel::V1_0, 22), "bf_isabella");
+        assert!(kokoro_speaker_id(KokoroModel::V1_0, "53").is_err());
+        assert!(kokoro_speaker_id(KokoroModel::V1_0, "bf_vale").is_err());
     }
 
     #[test]
@@ -733,6 +906,9 @@ mod tests {
         assert_eq!(TtsEngine::parse("kokoro").unwrap(), TtsEngine::Kokoro);
         assert_eq!(TtsEngine::parse("windows").unwrap(), TtsEngine::Windows);
         assert!(TtsEngine::parse("cloud").is_err());
+        assert_eq!(KokoroModel::parse("v1.1").unwrap(), KokoroModel::V1_1);
+        assert_eq!(KokoroModel::parse("v1_0").unwrap(), KokoroModel::V1_0);
+        assert!(KokoroModel::parse("latest").is_err());
         assert_eq!(validate_kokoro_speed(1.1).unwrap(), 1.1);
         assert!(validate_kokoro_speed(0.49).is_err());
         assert!(validate_kokoro_speed(f32::NAN).is_err());

@@ -26,7 +26,7 @@ Acceptance criteria:
 
 Branch: `phase/02-local-voice`
 
-Increment branches: `phase/02-dialog-mode`, `phase/02-kokoro-tts`
+Increment branches: `phase/02-dialog-mode`, `phase/02-kokoro-tts`, `phase/02-kokoro-model-profiles`
 
 Interaction increment branch: `phase/02-barge-in`
 
@@ -50,6 +50,8 @@ Scope:
 - Allow Codex response narration to be enabled independently from other spoken alerts.
 - Support an external TTS program over a simple UTF-8 standard-input contract.
 - Prefer local Kokoro neural speech through a pinned, checksum-verified, Python-free sherpa-onnx runtime.
+- Keep the lightweight Kokoro `v1_1` model as the default while allowing the 53-voice `v1_0` profile to be installed and selected alongside it.
+- Validate speaker names and numeric IDs against the selected model so IDs cannot silently change meaning.
 
 Acceptance criteria:
 
@@ -70,7 +72,7 @@ Implemented local transcription pipeline:
 4. Transcribe locally with the official prebuilt `whisper.cpp` CLI and `small.en-q5_1` model.
 5. Detect the wake phrase from the local transcript.
 
-Local Kokoro neural speech is implemented through the official sherpa-onnx Windows x64 runtime and a persistent Rust/CPAL helper. `scripts/setup-kokoro.sh` installs pinned, checksum-verified artifacts without Python; `--tts-engine auto` prefers it when installed. The model is loaded once, audio samples are played incrementally, and new speech cancels generation/playback. `--kokoro-voice` and `--kokoro-speed` configure it, while Windows `System.Speech` and the generic external-program contract remain available as fallbacks.
+Local Kokoro neural speech is implemented through the official sherpa-onnx Windows x64 runtime and a persistent Rust/CPAL helper. `scripts/setup-kokoro.sh` installs pinned, checksum-verified artifacts without Python; `--with-v1-0` adds the optional 53-voice model beside the lightweight default. `--tts-engine auto` prefers Kokoro when the selected model is installed. The model is loaded once, audio samples are played incrementally, and new speech cancels generation/playback. `--kokoro-model`, `--kokoro-voice`, and `--kokoro-speed` configure it, while Windows `System.Speech` and the generic external-program contract remain available as fallbacks.
 
 Bell and chime alerts default to silent. `--audible-alerts` enables them independently from spoken alerts and response narration.
 
