@@ -1,0 +1,18 @@
+[package]
+name = "voice-dev-capture"
+version = "0.1.0"
+edition = "2021"
+description = "Windows WASAPI utterance capture helper for voice-dev"
+license = "MIT"
+
+[dependencies]
+cpal = "0.15.3"
+hound = "3.5.1"
+
+# Windows Cargo builds this crate through a WSL UNC path, where incremental lock files are not
+# supported. Release builds are already non-incremental; these settings keep tests reliable too.
+[profile.dev]
+incremental = false
+
+[profile.test]
+incremental = false

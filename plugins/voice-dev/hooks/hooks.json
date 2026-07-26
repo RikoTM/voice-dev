@@ -1,0 +1,29 @@
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "voice-dev codex-hook permission-request",
+            "timeout": 120,
+            "statusMessage": "Listening for voice approval"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "voice-dev codex-hook stop",
+            "timeout": 120,
+            "statusMessage": "Speaking the Codex response"
+          }
+        ]
+      }
+    ]
+  }
+}
